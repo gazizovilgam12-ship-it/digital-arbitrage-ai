@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Digital Arbitrage AI</title>
+<style>
+:root{color-scheme:dark;--bg:#0b1220;--panel:#131e30;--panel2:#1a2940;--muted:#91a2ba;--text:#eef4ff;--blue:#60a5fa;--green:#34d399;--line:#263750}
+*{box-sizing:border-box}body{margin:0;background:linear-gradient(145deg,#0b1220,#101b2c);color:var(--text);font:15px/1.5 system-ui,-apple-system,Segoe UI,sans-serif}
+.wrap{max-width:1100px;margin:auto;padding:22px}.top{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:22px}
+.brand{display:flex;align-items:center;gap:12px}.logo{width:46px;height:46px;border-radius:14px;background:#1e3a65;display:grid;place-items:center;font-size:24px;color:var(--blue)}
+h1{font-size:21px;margin:0}small,.muted{color:var(--muted)}.pill{border:1px solid #80652a;color:#facc15;border-radius:30px;padding:5px 11px;font-size:12px}
+.hero{background:linear-gradient(120deg,#172b49,#142238);border:1px solid #294366;border-radius:20px;padding:24px;margin-bottom:18px}
+.hero h2{font-size:27px;margin:0 0 6px}.hero p{margin:0;color:#b8c8dd}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:17px}
+.statlabel{color:var(--muted);font-size:13px}.stat{font-size:25px;font-weight:700;margin-top:5px}
+.nav{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0}.nav button,button{background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:10px 14px;border-radius:11px;cursor:pointer;font:inherit}
+.nav button.active,button.primary{background:#1d4b80;border-color:#3974b5}
+section{display:none}section.active{display:block}.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
+.tag{font-size:12px;color:#fbbf24;background:#3a3019;padding:4px 8px;border-radius:20px}
+input{width:100%;max-width:260px;background:#0d1726;border:1px solid var(--line);border-radius:9px;padding:10px;color:var(--text)}
+label{display:block;color:var(--muted);margin:14px 0 6px}.note{background:#172438;border-radius:12px;padding:14px;color:#b8c8dd;margin-top:14px}
+footer{color:var(--muted);font-size:12px;text-align:center;margin:24px 0 8px}
+@media(max-width:760px){.stats{grid-template-columns:repeat(2,1fr)}.wrap{padding:15px}.hero h2{font-size:23px}}
+@media(max-width:390px){.stats{grid-template-columns:1fr 1fr}.stat{font-size:21px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header class="top">
+ <div class="brand"><div class="logo">✧</div><div><h1>Digital Arbitrage AI</h1><small>Панель управления цифровой торговлей</small></div></div>
+ <span class="pill">ДЕМО · НЕ ПОДКЛЮЧЕНО</span>
+</header>
+<div class="hero"><h2>Умный поиск выгодных сделок</h2><p>Сравнение цен, расчёт комиссий и контроль капитала — в одном месте.</p></div>
+<div class="stats">
+ <div class="card"><div class="statlabel">Рабочий капитал</div><div class="stat">0 ₽</div><small>Счета не подключены</small></div>
+ <div class="card"><div class="statlabel">Чистая прибыль</div><div class="stat">0 ₽</div><small>Реальных сделок нет</small></div>
+ <div class="card"><div class="statlabel">Завершённые сделки</div><div class="stat">0</div><small>Пока нет истории</small></div>
+ <div class="card"><div class="statlabel">Возможности</div><div class="stat">0</div><small>Источники цен не подключены</small></div>
+</div>
+<nav class="nav">
+ <button class="active" data-tab="overview">Обзор</button><button data-tab="deals">Сделки</button><button data-tab="markets">Площадки</button><button data-tab="finance">Финансы</button><button data-tab="settings">Настройки</button>
+</nav>
+<section id="overview" class="active card">
+ <h3>Состояние системы</h3>
+ <div class="row"><span>Сбор цен</span><span class="tag">Не подключён</span></div>
+ <div class="row"><span>Торговый движок</span><span class="tag">Не запущен</span></div>
+ <div class="row"><span>Telegram</span><span class="tag">Не подключён</span></div>
+ <div class="note">Это первая визуальная версия интерфейса. Она пока не совершает покупки, не принимает платежи и не подключена к торговым площадкам.</div>
+</section>
+<section id="deals" class="card"><h3>История сделок</h3><p class="muted">Сделок пока нет. После подключения источников здесь появятся цены покупки, продажи, комиссии и результат.</p></section>
+<section id="markets" class="card"><h3>Торговые площадки</h3>
+ <div class="row"><span>FunPay</span><span class="tag">Не подключена</span></div><div class="row"><span>Playerok</span><span class="tag">Не подключена</span></div><div class="row"><span>GGsel</span><span class="tag">Не подключена</span></div><div class="row"><span>Plati.Market</span><span class="tag">Не подключена</span></div>
+ <p class="muted">Подключим только доступные и разрешённые способы получения данных и выполнения операций.</p></section>
+<section id="finance" class="card"><h3>Финансы и распределение прибыли</h3>
+ <label for="capital">Тестовый капитал, ₽</label><input id="capital" type="number" min="0" value="1000">
+ <label for="reinvest">Доля реинвестирования: <strong id="reinvestValue">50%</strong></label><input id="reinvest" type="range" min="0" max="100" step="5" value="50">
+ <div class="row"><span>Реинвестирование</span><strong id="reinvestAmount">500 ₽</strong></div><div class="row"><span>Твои накопления</span><strong id="savedAmount">500 ₽</strong></div>
+ <div class="note">Калькулятор демонстрационный. Введённая сумма не переводится и не хранится на сайте.</div></section>
+<section id="settings" class="card"><h3>Настройки риска</h3>
+ <label for="margin">Минимальная целевая маржа: <strong id="marginValue">15%</strong></label><input id="margin" type="range" min="5" max="50" value="15">
+ <div class="note">Перед реальной торговлей добавим лимит на одну закупку, резерв, проверку комиссий и автоматическую остановку при ошибках или убытках.</div></section>
+<footer>Digital Arbitrage AI · Прототип интерфейса · Реальная торговля отключена</footer>
+</div>
+<script>
+document.querySelectorAll('.nav button').forEach(b=>b.addEventListener('click',()=>{
+ document.querySelectorAll('.nav button').forEach(x=>x.classList.toggle('active',x===b));
+ document.querySelectorAll('section').forEach(s=>s.classList.toggle('active',s.id===b.dataset.tab));
+}));
+const capital=document.getElementById('capital'), reinvest=document.getElementById('reinvest');
+function update(){const c=Math.max(0,Number(capital.value)||0),p=Number(reinvest.value);document.getElementById('reinvestValue').textContent=p+'%';document.getElementById('reinvestAmount').textContent=Math.round(c*p/100).toLocaleString('ru-RU')+' ₽';document.getElementById('savedAmount').textContent=Math.round(c*(100-p)/100).toLocaleString('ru-RU')+' ₽'}
+capital.addEventListener('input',update);reinvest.addEventListener('input',update);update();
+const margin=document.getElementById('margin');margin.addEventListener('input',()=>document.getElementById('marginValue').textContent=margin.value+'%');
+</script>
+</body></html>
