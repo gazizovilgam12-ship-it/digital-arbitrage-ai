@@ -1,12 +1,14 @@
-import os, time, threading, telebot
+import os, time, datetime, threading, telebot
 from telebot import types
 from flask import Flask, jsonify
-from strategy import bingx_req, calc_ema_rsi
+from strategy import bingx_req, calc_indicators
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 KEY = (os.environ.get("BINGX_API_KEY") or "").strip()
 SEC = (os.environ.get("BINGX_SECRET_KEY") or "").strip()
 ADMIN = (os.environ.get("ADMIN_CHAT_ID") or "").strip()
+MODE = (os.environ.get("TRADING_MODE") or "DEMO").strip().upper()
+UNIT = "USDT" if MODE == "REAL" else "VST"
 
 bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
@@ -20,14 +22,18 @@ COINS = {
 SL_PCT = 0.008
 TP_PCT = 0.016
 BE_PCT = 0.007
+MIN_ATR_PCT = 0.22  # Не входим в «спящий» рынок с размахом свечи меньше 0.22%
 
 state = {
     'chat_id': int(ADMIN) if ADMIN.isdigit() else None,
     'is_running': True if ADMIN.isdigit() else False,
     'trades_count': 0,
-    'total_profit_vst': 0.0,
+    'total_profit': 0.0,
+    'daily_trades': 0,
+    'daily_profit': 0.0,
+    'last_report_date': "",
     'recent_logs': [],
-    'positions': {s: {'in_position': False, 'side': None, 'entry_price': 0.0, 'stop': 0.0, 'be': False, 'last_price': 0.0, 'rsi': 50.0} for s in COINS}
+    'positions': {s: {'in_position': False, 'side': None, 'entry_price': 0.0, 'stop': 0.0, 'be': False, 'last_price': 0.0, 'rsi': 50.0, 'atr': 0.0} for s in COINS}
 }
 
 def log(msg):
@@ -35,7 +41,7 @@ def log(msg):
     state['recent_logs'] = state['recent_logs'][:20]
 
 def get_bal():
-    d = bingx_req(KEY, SEC, "GET", "/openApi/swap/v2/user/balance", signed=True)
+    d = bingx_req(KEY, SEC, "GET", "/openApi/swap/v2/user/balance", signed=True, mode=MODE)
     if d.get("code") == 0:
         b = d.get("data", {})
         if isinstance(b, dict) and "balance" in b:
@@ -46,10 +52,10 @@ def get_bal():
 
 def order(symbol, side, direction, qty):
     p = {"symbol": symbol, "side": side, "positionSide": direction, "type": "MARKET", "quantity": qty}
-    r = bingx_req(KEY, SEC, "POST", "/openApi/swap/v2/trade/order", p, signed=True)
+    r = bingx_req(KEY, SEC, "POST", "/openApi/swap/v2/trade/order", p, signed=True, mode=MODE)
     if r.get("code") == 109400:
         p["positionSide"] = "BOTH"
-        r = bingx_req(KEY, SEC, "POST", "/openApi/swap/v2/trade/order", p, signed=True)
+        r = bingx_req(KEY, SEC, "POST", "/openApi/swap/v2/trade/order", p, signed=True, mode=MODE)
     return r
 
 def send(txt):
@@ -59,30 +65,53 @@ def send(txt):
         except Exception as e:
             print(e)
 
+def check_daily_report():
+    now_msk = datetime.datetime.utcnow() + datetime.timedelta(hours=3)
+    today_str = now_msk.strftime("%Y-%m-%d")
+    if now_msk.hour == 21 and state['last_report_date'] != today_str:
+        state['last_report_date'] = today_str
+        try:
+            bal = f"{get_bal():,.2f} {UNIT}"
+        except Exception:
+            bal = "н/д"
+        send(
+            f"📅 *ЕЖЕДНЕВНЫЙ ОТЧЁТ (21:00 МСК)*\n"
+            f"• Режим: `{MODE}`\n"
+            f"• Сделок за сутки: `{state['daily_trades']}`\n"
+            f"• Результат за сутки: `{state['daily_profit']:+.2f} {UNIT}`\n"
+            f"• Текущий баланс: `{bal}`"
+        )
+        log(f"Отправлен суточный отчёт ({state['daily_profit']:+.2f} {UNIT})")
+        state['daily_trades'] = 0
+        state['daily_profit'] = 0.0
+
 def loop():
     if state['is_running'] and state['chat_id']:
-        send("🧠 *Pro-алгоритм запущен!*\nИндикаторы: `EMA-50 + RSI-14 (15m)`\nРежим: `LONG & SHORT` + `Безубыток`.")
-        log("Pro-алгоритм активирован.")
+        send(f"🧠 *Pro-алгоритм v2.0 запущен ({MODE})!*\nФильтры: `EMA-50 + RSI-14 + ATR-волатильность`\nОтчёты: ежедневно в `21:00 МСК`.")
+        log(f"Pro-алгоритм v2.0 ({MODE}) активирован.")
     while True:
+        check_daily_report()
         if state['is_running']:
             for sym, cfg in COINS.items():
                 try:
-                    price, ema, rsi, trend = calc_ema_rsi(sym)
+                    price, ema, rsi, atr, trend = calc_indicators(sym, mode=MODE)
                     pos = state['positions'][sym]
-                    pos['last_price'], pos['rsi'] = price, round(rsi, 1)
+                    pos['last_price'], pos['rsi'], pos['atr'] = price, round(rsi, 1), round(atr, 2)
                     amt, lbl = cfg["amount"], cfg["label"]
 
                     if not pos['in_position']:
+                        if atr < MIN_ATR_PCT:
+                            continue  # Рынок спит, пропускаем вход
                         if trend == "UP" and rsi <= 42.0:
                             if order(sym, "BUY", "LONG", amt).get("code") == 0:
                                 pos.update({'in_position': True, 'side': 'LONG', 'entry_price': price, 'stop': price * (1 - SL_PCT), 'be': False})
-                                log(f"LONG {lbl} по ${price:,.2f} (RSI {rsi:.1f})")
-                                send(f"🟢 *PRO-ВХОД LONG `{lbl}`*\nВход: `${price:,.2f}` | RSI: `{rsi:.1f}`\nТейк: `${price*(1+TP_PCT):,.2f}` | Стоп: `${pos['stop']:,.2f}`")
+                                log(f"LONG {lbl} по ${price:,.2f} (RSI {rsi:.1f}, ATR {atr:.2f}%)")
+                                send(f"🟢 *PRO-ВХОД LONG `{lbl}`*\nВход: `${price:,.2f}` | RSI: `{rsi:.1f}` | ATR: `{atr:.2f}%`\nТейк: `${price*(1+TP_PCT):,.2f}` | Стоп: `${pos['stop']:,.2f}`")
                         elif trend == "DOWN" and rsi >= 58.0:
                             if order(sym, "SELL", "SHORT", amt).get("code") == 0:
                                 pos.update({'in_position': True, 'side': 'SHORT', 'entry_price': price, 'stop': price * (1 + SL_PCT), 'be': False})
-                                log(f"SHORT {lbl} по ${price:,.2f} (RSI {rsi:.1f})")
-                                send(f"🔴 *PRO-ВХОД SHORT `{lbl}`*\nВход: `${price:,.2f}` | RSI: `{rsi:.1f}`\nТейк: `${price*(1-TP_PCT):,.2f}` | Стоп: `${pos['stop']:,.2f}`")
+                                log(f"SHORT {lbl} по ${price:,.2f} (RSI {rsi:.1f}, ATR {atr:.2f}%)")
+                                send(f"🔴 *PRO-ВХОД SHORT `{lbl}`*\nВход: `${price:,.2f}` | RSI: `{rsi:.1f}` | ATR: `{atr:.2f}%`\nТейк: `${price*(1-TP_PCT):,.2f}` | Стоп: `${pos['stop']:,.2f}`")
                     else:
                         ep = pos['entry_price']
                         if pos['side'] == 'LONG':
@@ -95,9 +124,11 @@ def loop():
                                     pnl = (price - ep) * amt
                                     pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'be': False})
                                     state['trades_count'] += 1
-                                    state['total_profit_vst'] += pnl
-                                    log(f"CLOSE LONG {lbl}: {pnl:+.2f} VST")
-                                    send(f"{'💰 *ТЕЙК*' if pnl > 0 else '🛑 *СТОП*'} LONG `{lbl}`: `{pnl:+.2f} VST`")
+                                    state['daily_trades'] += 1
+                                    state['total_profit'] += pnl
+                                    state['daily_profit'] += pnl
+                                    log(f"CLOSE LONG {lbl}: {pnl:+.2f} {UNIT}")
+                                    send(f"{'💰 *ТЕЙК*' if pnl > 0 else '🛑 *СТОП*'} LONG `{lbl}`: `{pnl:+.2f} {UNIT}`")
                         elif pos['side'] == 'SHORT':
                             if not pos['be'] and (ep - price) / ep >= BE_PCT:
                                 pos['stop'], pos['be'] = ep * 0.9985, True
@@ -108,9 +139,11 @@ def loop():
                                     pnl = (ep - price) * amt
                                     pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'be': False})
                                     state['trades_count'] += 1
-                                    state['total_profit_vst'] += pnl
-                                    log(f"CLOSE SHORT {lbl}: {pnl:+.2f} VST")
-                                    send(f"{'💰 *ТЕЙК*' if pnl > 0 else '🛑 *СТОП*'} SHORT `{lbl}`: `{pnl:+.2f} VST`")
+                                    state['daily_trades'] += 1
+                                    state['total_profit'] += pnl
+                                    state['daily_profit'] += pnl
+                                    log(f"CLOSE SHORT {lbl}: {pnl:+.2f} {UNIT}")
+                                    send(f"{'💰 *ТЕЙК*' if pnl > 0 else '🛑 *СТОП*'} SHORT `{lbl}`: `{pnl:+.2f} {UNIT}`")
                 except Exception as e:
                     print(sym, e)
         time.sleep(60)
@@ -118,13 +151,13 @@ def loop():
 def kb():
     m = types.ReplyKeyboardMarkup(resize_keyboard=True)
     m.row("▶️ Старт торговли", "⏸ Стоп торговли")
-    m.row("💼 Баланс и позиции", "🧠 Теханализ (EMA + RSI)")
+    m.row("💼 Баланс и позиции", "🧠 Теханализ (EMA + RSI + ATR)")
     return m
 
 @bot.message_handler(commands=['start'])
 def cmd_start(m):
     state['chat_id'] = m.chat.id
-    bot.send_message(m.chat.id, "🧠 *Digital Arbitrage AI — Pro Terminal*\nИндикаторы: `EMA-50 + RSI-14 (15m)`\nРежим: `LONG & SHORT` + `Безубыток`", parse_mode='Markdown', reply_markup=kb())
+    bot.send_message(m.chat.id, f"🧠 *Digital Arbitrage AI — Pro v2.0 ({MODE})*\nФильтры: `EMA-50 + RSI-14 + ATR`\nОтчёт за день: `21:00 МСК`", parse_mode='Markdown', reply_markup=kb())
 
 @bot.message_handler(func=lambda m: m.text == "▶️ Старт торговли")
 def cmd_run(m):
@@ -151,36 +184,15 @@ def cmd_bal(m):
         if p['in_position']:
             lines.append(f"• {c['label']}: *{p['side']}* по `${p['entry_price']:,.2f}`")
         else:
-            lines.append(f"• {c['label']}: ⚪ Ждёт сигнал (RSI `{p['rsi']}`)")
-    bot.send_message(m.chat.id, f"💼 *Демо-счет BingX:*\n• Баланс: `{bal}` VST | {st}\n• Сделок: `{state['trades_count']}` | Прибыль: `{state['total_profit_vst']:+.2f} VST`\n\n" + "\n".join(lines), parse_mode='Markdown')
+            lines.append(f"• {c['label']}: ⚪ Ждёт (RSI `{p['rsi']}`, ATR `{p['atr']}%`)")
+    bot.send_message(m.chat.id, f"💼 *Счёт BingX ({MODE}):*\n• Баланс: `{bal}` {UNIT} | {st}\n• Сделок: `{state['trades_count']}` | Прибыль: `{state['total_profit']:+.2f} {UNIT}`\n\n" + "\n".join(lines), parse_mode='Markdown')
 
-@bot.message_handler(func=lambda m: m.text == "🧠 Теханализ (EMA + RSI)")
+@bot.message_handler(func=lambda m: m.text == "🧠 Теханализ (EMA + RSI + ATR)")
 def cmd_ta(m):
     lines = []
     for s, c in COINS.items():
         try:
-            price, ema, rsi, trend = calc_ema_rsi(s)
-            arrow = "↗️ Рост (ищем LONG)" if trend == "UP" else "↘️ Падение (ищем SHORT)"
-            lines.append(f"*{c['label']}* (`${price:,.2f}`)\n  EMA-50: `${ema:,.2f}` | RSI: `{rsi:.1f}`\n  Тренд: {arrow}")
-        except Exception as e:
-            lines.append(f"*{c['label']}*: ошибка ({e})")
-    bot.send_message(m.chat.id, "🧠 *Теханализ 15m свечей:*\n\n" + "\n\n".join(lines), parse_mode='Markdown')
-
-@app.route('/')
-def index():
-    return "Digital Arbitrage AI Pro Bot is running 24/7!"
-
-@app.route('/api/stats')
-def api_stats():
-    try:
-        bal = get_bal()
-    except Exception:
-        bal = None
-    r = jsonify({"is_running": state['is_running'], "balance_vst": bal, "trades_count": state['trades_count'], "total_profit_vst": round(state['total_profit_vst'], 2), "positions": state['positions'], "logs": state['recent_logs']})
-    r.headers.add("Access-Control-Allow-Origin", "*")
-    return r
-
-if __name__ == '__main__':
-    threading.Thread(target=lambda: app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000))), daemon=True).start()
-    threading.Thread(target=loop, daemon=True).start()
-    bot.infinity_polling(skip_pending=True)
+            price, ema, rsi, atr, trend = calc_indicators(s, mode=MODE)
+            arrow = "↗️ Рост (LONG)" if trend == "UP" else "↘️ Падение (SHORT)"
+            vol_st = "✅ Активен" if atr >= MIN_ATR_PCT else "💤 Спит (<0.22%)"
+            lines.append(f"*{c['label']}* (`${price:,.2f}`)\n  EMA: `${ema:,.2f}` | RSI: `{rsi:.1f}`\n  ATR: `{atr:.2f}%` ({vol_st}) | {arrow}")
