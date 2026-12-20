@@ -167,7 +167,6 @@ def trading_loop():
                                 )
                             else:
                                 add_log(f"Ошибка SELL {label}: {order.get('msg')}")
-
                 except Exception as e:
                     print(f"Ошибка по {symbol}: {e}")
 
