@@ -6,36 +6,45 @@ import threading
 import requests
 import telebot
 from telebot import types
-from flask import Flask
+from flask import Flask, jsonify
 
-# --- 1. НАСТРОЙКИ ИЗ ПЕРЕМЕННЫХ RENDER ---
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 BINGX_API_KEY = (os.environ.get("BINGX_API_KEY") or "").strip()
 BINGX_SECRET_KEY = (os.environ.get("BINGX_SECRET_KEY") or "").strip()
+ADMIN_CHAT_ID = (os.environ.get("ADMIN_CHAT_ID") or "").strip()
 
 bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
 
-# Официальный адрес демо-сервера BingX (собираем безопасно без автозамены)
 BASE_URL = "".join(["https", "://", "open-api-vst", ".", "bingx", ".", "com"])
 
-# --- 2. ПАРАМЕТРЫ СТРАТЕГИИ ---
-SYMBOL = "BTC-USDT"
-TRADE_AMOUNT = 0.002       # Объем одной сделки в BTC (~180-200 виртуальных USDT)
-BUY_DROP_PCT = 0.003       # Покупаем при падении цены на 0.3% от локального максимума
-TAKE_PROFIT_PCT = 0.004    # Продаем с прибылью при росте на 0.4% от цены покупки
-
-state = {
-    'chat_id': None,
-    'is_running': False,
-    'in_position': False,
-    'entry_price': 0.0,
-    'recent_high': 0.0,
-    'trades_count': 0,
-    'total_profit_vst': 0.0
+COINS = {
+    "BTC-USDT": {"amount": 0.002, "label": "BTC"},
+    "ETH-USDT": {"amount": 0.05,  "label": "ETH"},
+    "SOL-USDT": {"amount": 1.0,   "label": "SOL"},
 }
 
-# --- 3. ФУНКЦИИ ЗАПРОСОВ К ДЕМО-API BINGX ---
+BUY_DROP_PCT = 0.003
+TAKE_PROFIT_PCT = 0.004
+STOP_LOSS_PCT = 0.010
+
+state = {
+    'chat_id': int(ADMIN_CHAT_ID) if ADMIN_CHAT_ID.isdigit() else None,
+    'is_running': True if ADMIN_CHAT_ID.isdigit() else False,
+    'trades_count': 0,
+    'total_profit_vst': 0.0,
+    'recent_logs': [],
+    'positions': {
+        sym: {'in_position': False, 'entry_price': 0.0, 'recent_high': 0.0, 'last_price': 0.0}
+        for sym in COINS
+    }
+}
+
+def add_log(msg):
+    timestamp = time.strftime("%H:%M:%S")
+    state['recent_logs'].insert(0, f"[{timestamp}] {msg}")
+    state['recent_logs'] = state['recent_logs'][:15]
+
 def bingx_request(method, path, params=None, signed=False):
     if params is None:
         params = {}
@@ -57,10 +66,12 @@ def bingx_request(method, path, params=None, signed=False):
     resp = requests.request(method, url, headers=headers, timeout=10)
     return resp.json()
 
-def get_btc_price():
-    data = bingx_request("GET", "/openApi/swap/v2/quote/ticker", {"symbol": SYMBOL})
+def get_price(symbol):
+    data = bingx_request("GET", "/openApi/swap/v2/quote/ticker", {"symbol": symbol})
     if data.get("code") == 0:
-        return float(data["data"]["lastPrice"])
+        price = float(data["data"]["lastPrice"])
+        state['positions'][symbol]['last_price'] = price
+        return price
     raise Exception(data.get("msg", str(data)))
 
 def get_vst_balance():
@@ -68,14 +79,14 @@ def get_vst_balance():
     if data.get("code") == 0:
         bal_info = data.get("data", {})
         if isinstance(bal_info, dict) and "balance" in bal_info:
-            return f"{float(bal_info['balance'].get('availableMargin', 0)):,.2f}"
+            return float(bal_info['balance'].get('availableMargin', 0))
         if isinstance(bal_info, list) and len(bal_info) > 0:
-            return f"{float(bal_info[0].get('availableMargin', 0)):,.2f}"
-    return f"Ошибка: {data.get('msg', data)}"
+            return float(bal_info[0].get('availableMargin', 0))
+    raise Exception(data.get("msg", str(data)))
 
-def place_market_order(side, quantity):
+def place_market_order(symbol, side, quantity):
     params = {
-        "symbol": SYMBOL,
+        "symbol": symbol,
         "side": side,
         "positionSide": "LONG",
         "type": "MARKET",
@@ -95,65 +106,77 @@ def notify(text):
         except Exception as e:
             print(f"Ошибка отправки в Telegram: {e}")
 
-# --- 4. ФОНОВЫЙ ЦИКЛ АВТОМАТИЧЕСКОЙ ТОРГОВЛИ ---
 def trading_loop():
+    if state['is_running'] and state['chat_id']:
+        notify("🔄 *Сервер запущен!* Автоторговля по BTC, ETH и SOL активна 24/7.")
+        add_log("Сервер запущен, автоторговля активна.")
+
     while True:
         if state['is_running']:
-            try:
-                current_price = get_btc_price()
+            for symbol, cfg in COINS.items():
+                try:
+                    current_price = get_price(symbol)
+                    pos = state['positions'][symbol]
+                    amount = cfg["amount"]
+                    label = cfg["label"]
 
-                if state['recent_high'] == 0.0 or current_price > state['recent_high']:
-                    state['recent_high'] = current_price
+                    if pos['recent_high'] == 0.0 or current_price > pos['recent_high']:
+                        pos['recent_high'] = current_price
 
-                # ЛОГИКА ПОКУПКИ
-                if not state['in_position']:
-                    target_buy_price = state['recent_high'] * (1 - BUY_DROP_PCT)
-                    if current_price <= target_buy_price:
-                        order = place_market_order("BUY", TRADE_AMOUNT)
-                        if order.get("code") == 0:
-                            state['in_position'] = True
-                            state['entry_price'] = current_price
-                            notify(
-                                f"🟢 *ДЕМО-ПОКУПКА (LONG)*\n"
-                                f"Пара: `{SYMBOL}`\n"
-                                f"Цена входа: `${current_price:,.2f}`\n"
-                                f"Объем: `{TRADE_AMOUNT} BTC`\n"
-                                f"Цель продажи: `${current_price * (1 + TAKE_PROFIT_PCT):,.2f}`"
-                            )
-                        else:
-                            notify(f"⚠️ Ошибка демо-покупки: `{order.get('msg', order)}`")
+                    if not pos['in_position']:
+                        target_buy = pos['recent_high'] * (1 - BUY_DROP_PCT)
+                        if current_price <= target_buy:
+                            order = place_market_order(symbol, "BUY", amount)
+                            if order.get("code") == 0:
+                                pos['in_position'] = True
+                                pos['entry_price'] = current_price
+                                add_log(f"BUY {label} по ${current_price:,.2f}")
+                                notify(
+                                    f"🟢 *ДЕМО-ПОКУПКА {label} (LONG)*\n"
+                                    f"Цена входа: `${current_price:,.2f}`\n"
+                                    f"Объем: `{amount} {label}`\n"
+                                    f"Цель прибыли (+0.4%): `${current_price * (1 + TAKE_PROFIT_PCT):,.2f}`\n"
+                                    f"Стоп-лосс (-1.0%): `${current_price * (1 - STOP_LOSS_PCT):,.2f}`"
+                                )
+                            else:
+                                add_log(f"Ошибка BUY {label}: {order.get('msg')}")
+                    else:
+                        take_profit_price = pos['entry_price'] * (1 + TAKE_PROFIT_PCT)
+                        stop_loss_price = pos['entry_price'] * (1 - STOP_LOSS_PCT)
 
-                # ЛОГИКА ПРОДАЖИ
-                else:
-                    target_sell_price = state['entry_price'] * (1 + TAKE_PROFIT_PCT)
-                    if current_price >= target_sell_price:
-                        order = place_market_order("SELL", TRADE_AMOUNT)
-                        if order.get("code") == 0:
-                            profit = (current_price - state['entry_price']) * TRADE_AMOUNT
-                            state['in_position'] = False
-                            state['entry_price'] = 0.0
-                            state['recent_high'] = current_price
-                            state['trades_count'] += 1
-                            state['total_profit_vst'] += profit
-                            notify(
-                                f"💰 *ДЕМО-ПРОДАЖА (ПРИБЫЛЬ ЗАФИКСИРОВАНА)*\n"
-                                f"Цена выхода: `${current_price:,.2f}`\n"
-                                f"Прибыль за сделку: `+{profit:.2f} VST`\n"
-                                f"Всего закрыто сделок: `{state['trades_count']}`"
-                            )
-                        else:
-                            notify(f"⚠️ Ошибка демо-продажи: `{order.get('msg', order)}`")
+                        if current_price >= take_profit_price or current_price <= stop_loss_price:
+                            order = place_market_order(symbol, "SELL", amount)
+                            if order.get("code") == 0:
+                                profit = (current_price - pos['entry_price']) * amount
+                                pos['in_position'] = False
+                                pos['entry_price'] = 0.0
+                                pos['recent_high'] = current_price
+                                state['trades_count'] += 1
+                                state['total_profit_vst'] += profit
 
-            except Exception as e:
-                print(f"Ошибка в торговом цикле: {e}")
+                                is_win = profit >= 0
+                                title = "💰 *ДЕМО-ПРОДАЖА (ТЕЙК-ПРОФИТ)*" if is_win else "🛑 *ДЕМО-ПРОДАЖА (СТОП-ЛОСС)*"
+                                sign = "+" if is_win else ""
+                                add_log(f"SELL {label} по ${current_price:,.2f} ({sign}{profit:.2f} VST)")
+                                notify(
+                                    f"{title}\n"
+                                    f"Монета: `{label}`\n"
+                                    f"Цена выхода: `${current_price:,.2f}`\n"
+                                    f"Результат: `{sign}{profit:.2f} VST`\n"
+                                    f"Всего закрыто сделок: `{state['trades_count']}`"
+                                )
+                            else:
+                                add_log(f"Ошибка SELL {label}: {order.get('msg')}")
+
+                except Exception as e:
+                    print(f"Ошибка по {symbol}: {e}")
 
         time.sleep(60)
 
-# --- 5. КОМАНДЫ И КНОПКИ TELEGRAM ---
 def main_keyboard():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
     kb.row("▶️ Старт торговли", "⏸ Стоп торговли")
-    kb.row("💼 Баланс и статус", "📊 Текущая цена BTC")
+    kb.row("💼 Баланс и позиции", "📊 Курсы BTC / ETH / SOL")
     return kb
 
 @bot.message_handler(commands=['start'])
@@ -161,9 +184,9 @@ def handle_start(message):
     state['chat_id'] = message.chat.id
     bot.send_message(
         message.chat.id,
-        "🤖 *Digital Arbitrage AI — Демо-трейдинг (BingX VST)*\n\n"
-        "Чат привязан для уведомлений о сделках.\n"
-        "Используйте кнопки ниже для управления роботом:",
+        f"🤖 *Digital Arbitrage AI — Pro Демо-трейдинг*\n\n"
+        f"Ваш Chat ID: `{message.chat.id}`\n"
+        f"Активные пары: `BTC`, `ETH`, `SOL` (Тейк: +0.4%, Стоп: -1.0%).",
         parse_mode='Markdown',
         reply_markup=main_keyboard()
     )
@@ -173,54 +196,52 @@ def handle_run(message):
     state['chat_id'] = message.chat.id
     if not state['is_running']:
         state['is_running'] = True
-        state['recent_high'] = 0.0
-        bot.send_message(message.chat.id, "✅ *Автоторговля ЗАПУЩЕНА!* Бот анализирует рынок каждую минуту.", parse_mode='Markdown')
+        for sym in COINS:
+            state['positions'][sym]['recent_high'] = 0.0
+        add_log("Торговля запущена вручную.")
+        bot.send_message(message.chat.id, "✅ *Автоторговля ЗАПУЩЕНА* по BTC, ETH и SOL!", parse_mode='Markdown')
     else:
         bot.send_message(message.chat.id, "ℹ️ Торговля уже запущена.")
 
 @bot.message_handler(func=lambda m: m.text == "⏸ Стоп торговли")
 def handle_stop(message):
     state['is_running'] = False
+    add_log("Торговля остановлена вручную.")
     bot.send_message(message.chat.id, "⏸ *Автоторговля ОСТАНОВЛЕНА.*", parse_mode='Markdown')
 
-@bot.message_handler(func=lambda m: m.text == "💼 Баланс и статус")
+@bot.message_handler(func=lambda m: m.text == "💼 Баланс и позиции")
 def handle_balance(message):
     state['chat_id'] = message.chat.id
     try:
-        bal = get_vst_balance()
+        bal = f"{get_vst_balance():,.2f}"
     except Exception as e:
-        bal = f"Ошибка: {e}"
+        bal = f"Ошибка ({e})"
+
     status_text = "🟢 Работает" if state['is_running'] else "🔴 На паузе"
-    pos_text = f"Открыта по ${state['entry_price']:,.2f}" if state['in_position'] else "Нет открытой сделки"
+    pos_lines = []
+    for sym, cfg in COINS.items():
+        p = state['positions'][sym]
+        if p['in_position']:
+            pos_lines.append(f"• {cfg['label']}: 🟢 В сделке по `${p['entry_price']:,.2f}`")
+        else:
+            pos_lines.append(f"• {cfg['label']}: ⚪ Ожидает откат")
+
     bot.send_message(
         message.chat.id,
         f"💼 *Состояние демо-счета BingX:*\n"
         f"• Доступно: `{bal}` VST\n"
         f"• Статус бота: {status_text}\n"
-        f"• Позиция: {pos_text}\n"
         f"• Закрыто сделок: `{state['trades_count']}`\n"
-        f"• Итоговая прибыль: `{state['total_profit_vst']:.2f} VST`",
+        f"• Итоговая прибыль: `{state['total_profit_vst']:+.2f} VST`\n\n"
+        f"*Позиции по монетам:*\n" + "\n".join(pos_lines),
         parse_mode='Markdown'
     )
 
-@bot.message_handler(func=lambda m: m.text == "📊 Текущая цена BTC")
+@bot.message_handler(func=lambda m: m.text == "📊 Курсы BTC / ETH / SOL")
 def handle_price(message):
-    try:
-        price = get_btc_price()
-        bot.send_message(message.chat.id, f"📈 Текущая цена BTC/USDT: `${price:,.2f}`", parse_mode='Markdown')
-    except Exception as e:
-        bot.send_message(message.chat.id, f"⚠️ Ошибка запроса цены: `{e}`", parse_mode='Markdown')
-
-# --- 6. ВЕБ-СЕРВЕР ДЛЯ RENDER + UPTIMEROBOT ---
-@app.route('/')
-def index():
-    return "Digital Arbitrage AI Bot is running 24/7!"
-
-def run_flask():
-    port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
-
-if __name__ == '__main__':
-    threading.Thread(target=run_flask, daemon=True).start()
-    threading.Thread(target=trading_loop, daemon=True).start()
-    bot.infinity_polling(skip_pending=True)
+    lines = []
+    for sym, cfg in COINS.items():
+        try:
+            price = get_price(sym)
+            lines.append(f"• *{cfg['label']}:* `${price:,.2f}`")
+        except Exception as e:
