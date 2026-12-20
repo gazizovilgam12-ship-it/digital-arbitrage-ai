@@ -17,7 +17,7 @@ bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
 
 # Официальный адрес демо-сервера BingX (VST)
-BASE_URL = "https://bingx.com"
+BASE_URL = "https://" + "https://bingx.com"
 
 # --- 2. ПАРАМЕТРЫ СТРАТЕГИИ ---
 SYMBOL = "BTC-USDT"
@@ -82,7 +82,6 @@ def place_market_order(side, quantity):
         "quantity": quantity
     }
     res = bingx_request("POST", "/openApi/swap/v2/trade/order", params, signed=True)
-    # Если на аккаунте включен односторонний режим позиций, повторяем с positionSide=BOTH
     if res.get("code") == 109400:
         params["positionSide"] = "BOTH"
         res = bingx_request("POST", "/openApi/swap/v2/trade/order", params, signed=True)
