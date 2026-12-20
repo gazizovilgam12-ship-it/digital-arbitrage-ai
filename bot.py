@@ -1,7 +1,7 @@
 import os, time, datetime, threading, telebot
-from flask import Flask, jsonify
+from flask import Flask
 from strategy import bingx_req, calc_indicators
-from ui import get_keyboard, format_analytics
+from ui import get_keyboard, format_analytics, format_ta, make_stats_json
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 KEY = (os.environ.get("BINGX_API_KEY") or "").strip()
@@ -34,6 +34,27 @@ state = {
 def log(msg):
     state['recent_logs'].insert(0, f"[{time.strftime('%H:%M:%S')}] {msg}")
     state['recent_logs'] = state['recent_logs'][:20]
+
+def sync_positions():
+    try:
+        d = bingx_req(KEY, SEC, "GET", "/openApi/swap/v2/user/positions", signed=True, mode=MODE)
+        if d.get("code") == 0:
+            active = {}
+            for item in d.get("data", []):
+                sym, amt = item.get("symbol"), float(item.get("positionAmt", 0))
+                if sym in COINS and abs(amt) > 0:
+                    side = "LONG" if amt > 0 else "SHORT"
+                    active[sym] = (side, float(item.get("avgPrice", 0)))
+            for sym in COINS:
+                pos = state['positions'][sym]
+                if sym in active and not pos['in_position']:
+                    side, ep = active[sym]
+                    stop = ep * (1 - SL_PCT) if side == "LONG" else ep * (1 + SL_PCT)
+                    pos.update({'in_position': True, 'side': side, 'entry_price': ep, 'stop': stop, 'be': False})
+                elif sym not in active and pos['in_position']:
+                    pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'be': False})
+    except Exception as e:
+        print("Sync:", e)
 
 def get_bal():
     d = bingx_req(KEY, SEC, "GET", "/openApi/swap/v2/user/balance", signed=True, mode=MODE)
@@ -76,12 +97,16 @@ def check_daily_report():
         state['daily_trades'], state['daily_profit'] = 0, 0.0
 
 def loop():
+    sync_positions()
     if state['is_running'] and state['chat_id']:
-        send(f"🧠 *Pro-алгоритм v2.1 ({MODE}) запущен!*\nФильтры: `EMA-50 + RSI-14 + ATR` | Аналитика активна.")
-        log(f"Pro-алгоритм v2.1 ({MODE}) запущен.")
+        opened = [COINS[s]['label'] for s in COINS if state['positions'][s]['in_position']]
+        note = f"\nПодхвачены открытые сделки: `{', '.join(opened)}`" if opened else ""
+        send(f"🧠 *Pro v2.2 ({MODE}) запущен!*{note}")
+        log(f"Pro v2.2 ({MODE}) запущен.")
     while True:
         check_daily_report()
         if state['is_running']:
+            sync_positions()
             for sym, cfg in COINS.items():
                 try:
                     price, ema, rsi, atr, trend = calc_indicators(sym, mode=MODE)
@@ -131,7 +156,7 @@ def loop():
 @bot.message_handler(commands=['start'])
 def cmd_start(m):
     state['chat_id'] = m.chat.id
-    bot.send_message(m.chat.id, f"🧠 *Digital Arbitrage AI — Pro v2.1 ({MODE})*", parse_mode='Markdown', reply_markup=get_keyboard())
+    bot.send_message(m.chat.id, f"🧠 *Digital Arbitrage AI — Pro v2.2 ({MODE})*", parse_mode='Markdown', reply_markup=get_keyboard())
 
 @bot.message_handler(func=lambda m: m.text == "▶️ Старт торговли")
 def cmd_run(m):
@@ -146,6 +171,7 @@ def cmd_stop(m):
 @bot.message_handler(func=lambda m: m.text == "💼 Баланс и позиции")
 def cmd_bal(m):
     state['chat_id'] = m.chat.id
+    sync_positions()
     try: bal = f"{get_bal():,.2f}"
     except Exception as e: bal = f"Ошибка ({e})"
     st = "🟢 Работает" if state['is_running'] else "🔴 На паузе"
@@ -154,30 +180,4 @@ def cmd_bal(m):
 
 @bot.message_handler(func=lambda m: m.text == "🧠 Теханализ (EMA + RSI + ATR)")
 def cmd_ta(m):
-    lines = []
-    for s, c in COINS.items():
-        try:
-            price, ema, rsi, atr, trend = calc_indicators(s, mode=MODE)
-            arrow = "↗️ Рост (LONG)" if trend == "UP" else "↘️ Падение (SHORT)"
-            vol_st = "✅ Активен" if atr >= MIN_ATR_PCT else "💤 Спит (<0.22%)"
-            lines.append(f"*{c['label']}* (`${price:,.2f}`)\n  EMA: `${ema:,.2f}` | RSI: `{rsi:.1f}`\n  ATR: `{atr:.2f}%` ({vol_st}) | {arrow}")
-        except Exception as e:
-            lines.append(f"*{c['label']}*: ошибка ({e})")
-    bot.send_message(m.chat.id, "🧠 *Теханализ 15m свечей:*\n\n" + "\n\n".join(lines), parse_mode='Markdown')
-
-@bot.message_handler(func=lambda m: m.text == "📈 Аналитика и Winrate")
-def cmd_stats(m):
-    bot.send_message(m.chat.id, format_analytics(state, UNIT), parse_mode='Markdown')
-
-@app.route('/')
-def index(): return f"Digital Arbitrage AI Pro v2.1 ({MODE}) is running 24/7!"
-
-@app.route('/api/stats')
-def api_stats():
-    try: bal = get_bal()
-    except Exception: bal = None
-    r = jsonify({"is_running": state['is_running'], "balance_vst": bal, "trades_count": state['trades_count'], "total_profit_vst": round(state['total_profit'], 2), "positions": state['positions'], "logs": state['recent_logs']})
-    r.headers.add("Access-Control-Allow-Origin", "*")
-    return r
-
-if __name__ == '__main__':
+    bot.send_message(m.chat.id, format_ta(COINS, MODE, MIN_ATR_PCT), parse_mode='Markdown')
