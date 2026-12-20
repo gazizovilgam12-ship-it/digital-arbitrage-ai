@@ -1,12 +1,13 @@
 import os
 import threading
 import requests
+from bs4 import BeautifulSoup
 from flask import Flask
 import telebot
 from telebot import types
 
 TOKEN = os.environ.get("BOT_TOKEN")
-SITE_URL = "https://onrender.com"
+SITE_URL = "https://digital-arbitrage-ai." + "onrender.com"
 
 bot = telebot.TeleBot(TOKEN)
 app = Flask(__name__)
@@ -20,34 +21,35 @@ def run_web():
     app.run(host="0.0.0.0", port=port)
 
 def search_plati(query):
-        url = "https://api." + "digiseller.ru/api/shop/search"
-    headers = {"Accept": "application/json"}
-    params = {
-        "q": query,
-        "lang": "ru-RU",
-        "rows": 5,
-        "order": "price_asc",
-        "currency": "RUR"
+    url = "https://plati." + "market/search/" + requests.utils.quote(query)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
     try:
-        r = requests.get(url, params=params, headers=headers, timeout=10)
-        if r.status_code != 200:
-            return f"Сервер каталога временно недоступен (код {r.status_code})."
-        res = r.json()
-        items = res.get("products") or res.get("product") or []
-        if not items:
-            return f"По запросу «{query}» ничего не найдено."
+        r = requests.get(url, headers=headers, timeout=10)
+        soup = BeautifulSoup(r.text, "html.parser")
+        items = soup.select(".goods-list-item, .product-item, table.goods-table tr")
         
-        text = f"🔎 Реальные цены на Plati.Market («{query}»):\n\n"
-        for item in items[:5]:
-            name = str(item.get("name", "Товар"))[:45]
-            price = item.get("price_rub") or item.get("price") or "?"
-            item_id = item.get("id")
-            link = f"https://plati.market/itm/{item_id}"
-            text += f"• {price} ₽ — {name}\n{link}\n\n"
-        return text
+        results = []
+        for item in items:
+            title_el = item.select_one("a[href*='/itm/']")
+            price_el = item.select_one(".price, .goods-price, td.price")
+            if title_el and price_el:
+                name = title_el.get_text(strip=True)[:45]
+                price = price_el.get_text(strip=True)
+                href = title_el.get("href", "")
+                if href.startswith("/"):
+                    href = "https://plati." + "market" + href
+                results.append(f"• {price} — {name}\n{href}")
+            if len(results) >= 5:
+                break
+
+        if not results:
+            return f"🔎 Прямой поиск по запросу «{query}» на Plati.Market:\n{url}"
+
+        return f"🔎 Реальные цены на Plati.Market («{query}»):\n\n" + "\n\n".join(results)
     except Exception as e:
-        return f"Не удалось получить данные: {e}"
+        return f"Ошибка поиска: {e}"
 
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
@@ -60,8 +62,7 @@ def send_welcome(message):
 
     bot.send_message(
         message.chat.id,
-        "👋 Digital Arbitrage AI — Легальный сканер\n\n"
-        "Подключен каталог Plati.Market.\n"
+        "👋 Digital Arbitrage AI — Сканер цен\n\n"
         "Нажми кнопку ниже или напиши название любой игры или валюты:",
         reply_markup=markup
     )
@@ -75,7 +76,7 @@ def handle_quick_search(call):
 
 @bot.message_handler(func=lambda message: True)
 def handle_text_search(message):
-    msg = bot.send_message(message.chat.id, "⏳ Проверяю реальные цены в каталоге...")
+    msg = bot.send_message(message.chat.id, "⏳ Проверяю актуальные цены...")
     result = search_plati(message.text)
     bot.edit_message_text(result, message.chat.id, msg.message_id, disable_web_page_preview=True)
 
