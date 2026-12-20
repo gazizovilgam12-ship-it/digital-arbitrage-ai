@@ -17,21 +17,25 @@ COINS = {
     "SOL-USDT": {"amount": 1.0,   "label": "SOL"},
 }
 
+STOP_LOSS_PCT = 0.008      # Стоп-лосс: -0.8%
+TAKE_PROFIT_PCT = 0.016    # Тейк-профит: +1.6% (соотношение 1:2)
+BREAKEVEN_TRIGGER = 0.007  # При +0.7% переносим стоп в безубыток (+0.15%)
+
 state = {
     'chat_id': int(ADMIN_CHAT_ID) if ADMIN_CHAT_ID.isdigit() else None,
     'is_running': True if ADMIN_CHAT_ID.isdigit() else False,
-    'buy_drop_pct': 0.003,
-    'take_profit_pct': 0.004,
-    'stop_loss_pct': 0.010,
     'trades_count': 0,
     'total_profit_vst': 0.0,
     'recent_logs': [],
-    'positions': {s: {'in_position': False, 'entry_price': 0.0, 'recent_high': 0.0, 'last_price': 0.0} for s in COINS}
+    'positions': {
+        s: {'in_position': False, 'side': None, 'entry_price': 0.0, 'stop_price': 0.0, 'breakeven': False, 'last_price': 0.0, 'rsi': 50.0, 'trend': '—'}
+        for s in COINS
+    }
 }
 
 def add_log(msg):
     state['recent_logs'].insert(0, f"[{time.strftime('%H:%M:%S')}] {msg}")
-    state['recent_logs'] = state['recent_logs'][:15]
+    state['recent_logs'] = state['recent_logs'][:20]
 
 def bingx_request(method, path, params=None, signed=False):
     params = params or {}
@@ -46,33 +50,30 @@ def bingx_request(method, path, params=None, signed=False):
         url = f"{BASE_URL}{path}?{qs}" if qs else f"{BASE_URL}{path}"
     return requests.request(method, url, headers=headers, timeout=10).json()
 
-def sync_positions_from_exchange():
-    try:
-        data = bingx_request("GET", "/openApi/swap/v2/user/positions", signed=True)
-        if data.get("code") == 0:
-            active_map = {}
-            for item in data.get("data", []):
-                sym = item.get("symbol")
-                amt = float(item.get("positionAmt", 0))
-                if sym in COINS and amt > 0:
-                    active_map[sym] = float(item.get("avgPrice", 0))
-            for sym in COINS:
-                if sym in active_map:
-                    state['positions'][sym]['in_position'] = True
-                    state['positions'][sym]['entry_price'] = active_map[sym]
-                else:
-                    state['positions'][sym]['in_position'] = False
-                    state['positions'][sym]['entry_price'] = 0.0
-    except Exception as e:
-        print("Sync error:", e)
+def get_indicators(symbol):
+    data = bingx_request("GET", "/openApi/swap/v2/quote/klines", {"symbol": symbol, "interval": "15m", "limit": 65})
+    if data.get("code") != 0 or not data.get("data"):
+        raise Exception(data.get("msg", "Ошибка свечей"))
+    candles = sorted(data["data"], key=lambda x: int(x["time"]))
+    closes = [float(c["close"]) for c in candles]
+    price = closes[-1]
 
-def get_price(symbol):
-    data = bingx_request("GET", "/openApi/swap/v2/quote/ticker", {"symbol": symbol})
-    if data.get("code") == 0:
-        price = float(data["data"]["lastPrice"])
-        state['positions'][symbol]['last_price'] = price
-        return price
-    raise Exception(data.get("msg", str(data)))
+    # Расчет EMA-50 (фильтр тренда)
+    k = 2 / (50 + 1)
+    ema = closes[0]
+    for c in closes[1:]:
+        ema = c * k + ema * (1 - k)
+
+    # Расчет RSI-14 (индекс относительной силы)
+    deltas = [closes[i] - closes[i - 1] for i in range(-14, 0)]
+    gains = sum(d for d in deltas if d > 0) / 14
+    losses = sum(-d for d in deltas if d < 0) / 14
+    rsi = 100.0 if losses == 0 else 100.0 - (100.0 / (1.0 + gains / losses))
+
+    trend = "UP" if price > ema else "DOWN"
+    pos = state['positions'][symbol]
+    pos['last_price'], pos['rsi'], pos['trend'] = price, round(rsi, 1), trend
+    return price, ema, rsi, trend
 
 def get_vst_balance():
     data = bingx_request("GET", "/openApi/swap/v2/user/balance", signed=True)
@@ -84,8 +85,18 @@ def get_vst_balance():
             return float(b[0].get('availableMargin', 0))
     raise Exception(data.get("msg", str(data)))
 
-def place_market_order(symbol, side, quantity):
-    params = {"symbol": symbol, "side": side, "positionSide": "LONG", "type": "MARKET", "quantity": quantity}
+def open_position(symbol, direction, quantity):
+    side = "BUY" if direction == "LONG" else "SELL"
+    params = {"symbol": symbol, "side": side, "positionSide": direction, "type": "MARKET", "quantity": quantity}
+    res = bingx_request("POST", "/openApi/swap/v2/trade/order", params, signed=True)
+    if res.get("code") == 109400:
+        params["positionSide"] = "BOTH"
+        res = bingx_request("POST", "/openApi/swap/v2/trade/order", params, signed=True)
+    return res
+
+def close_position(symbol, direction, quantity):
+    side = "SELL" if direction == "LONG" else "BUY"
+    params = {"symbol": symbol, "side": side, "positionSide": direction, "type": "MARKET", "quantity": quantity}
     res = bingx_request("POST", "/openApi/swap/v2/trade/order", params, signed=True)
     if res.get("code") == 109400:
         params["positionSide"] = "BOTH"
@@ -100,41 +111,74 @@ def notify(text):
             print(e)
 
 def trading_loop():
-    sync_positions_from_exchange()
     if state['is_running'] and state['chat_id']:
-        open_c = [COINS[s]['label'] for s in COINS if state['positions'][s]['in_position']]
-        sync_note = f"\nПодхвачены открытые позиции: `{', '.join(open_c)}`" if open_c else ""
-        notify(f"🔄 *Сервер запущен!* Синхронизация с BingX выполнена.{sync_note}")
-        add_log("Сервер запущен, позиции синхронизированы.")
+        notify("🧠 *Pro-алгоритм запущен!*\nСтратегия: `EMA-50 + RSI-14 (15m)`\nРежим: `LONG & SHORT` | Риск/Прибыль: `1:2` + `Безубыток`.")
+        add_log("Pro-алгоритм (EMA-50 + RSI-14) активирован.")
 
     while True:
         if state['is_running']:
-            sync_positions_from_exchange()
             for symbol, cfg in COINS.items():
                 try:
-                    price = get_price(symbol)
+                    price, ema, rsi, trend = get_indicators(symbol)
                     pos = state['positions'][symbol]
                     amt, lbl = cfg["amount"], cfg["label"]
-                    if pos['recent_high'] == 0.0 or price > pos['recent_high']:
-                        pos['recent_high'] = price
+
                     if not pos['in_position']:
-                        if price <= pos['recent_high'] * (1 - state['buy_drop_pct']):
-                            order = place_market_order(symbol, "BUY", amt)
+                        # СИГНАЛ LONG: Восходящий тренд + перепроданность по RSI
+                        if trend == "UP" and rsi <= 42.0:
+                            order = open_position(symbol, "LONG", amt)
                             if order.get("code") == 0:
-                                pos['in_position'], pos['entry_price'] = True, price
-                                add_log(f"BUY {lbl} по ${price:,.2f}")
-                                notify(f"🟢 *ДЕМО-ПОКУПКА {lbl}*\nВход: `${price:,.2f}` | Объем: `{amt} {lbl}`\nЦель: `${price*(1+state['take_profit_pct']):,.2f}` | Стоп: `${price*(1-state['stop_loss_pct']):,.2f}`")
+                                pos.update({'in_position': True, 'side': 'LONG', 'entry_price': price, 'stop_price': price * (1 - STOP_LOSS_PCT), 'breakeven': False})
+                                add_log(f"LONG {lbl} по ${price:,.2f} (RSI {rsi:.1f})")
+                                notify(f"🟢 *PRO-ВХОД LONG `{lbl}`*\nЦена: `${price:,.2f}` | RSI: `{rsi:.1f}` (Тренд ↗️)\nТейк (+1.6%): `${price*(1+TAKE_PROFIT_PCT):,.2f}`\nСтоп (-0.8%): `${pos['stop_price']:,.2f}`")
+
+                        # СИГНАЛ SHORT: Нисходящий тренд + перекупленность по RSI
+                        elif trend == "DOWN" and rsi >= 58.0:
+                            order = open_position(symbol, "SHORT", amt)
+                            if order.get("code") == 0:
+                                pos.update({'in_position': True, 'side': 'SHORT', 'entry_price': price, 'stop_price': price * (1 + STOP_LOSS_PCT), 'breakeven': False})
+                                add_log(f"SHORT {lbl} по ${price:,.2f} (RSI {rsi:.1f})")
+                                notify(f"🔴 *PRO-ВХОД SHORT `{lbl}`*\nЦена: `${price:,.2f}` | RSI: `{rsi:.1f}` (Тренд ↘️)\nТейк (+1.6%): `${price*(1-TAKE_PROFIT_PCT):,.2f}`\nСтоп (-0.8%): `${pos['stop_price']:,.2f}`")
+
                     else:
-                        if price >= pos['entry_price'] * (1 + state['take_profit_pct']) or price <= pos['entry_price'] * (1 - state['stop_loss_pct']):
-                            order = place_market_order(symbol, "SELL", amt)
-                            if order.get("code") == 0:
-                                profit = (price - pos['entry_price']) * amt
-                                pos['in_position'], pos['entry_price'], pos['recent_high'] = False, 0.0, price
-                                state['trades_count'] += 1
-                                state['total_profit_vst'] += profit
-                                title = "💰 *ТЕЙК-ПРОФИТ*" if profit >= 0 else "🛑 *СТОП-ЛОСС*"
-                                add_log(f"SELL {lbl} по ${price:,.2f} ({profit:+.2f} VST)")
-                                notify(f"{title} `{lbl}`\nВыход: `${price:,.2f}` | Итог: `{profit:+.2f} VST`\nСделок: `{state['trades_count']}`")
+                        entry = pos['entry_price']
+                        if pos['side'] == 'LONG':
+                            pnl_pct = (price - entry) / entry
+                            if not pos['breakeven'] and pnl_pct >= BREAKEVEN_TRIGGER:
+                                pos['stop_price'] = entry * 1.0015
+                                pos['breakeven'] = True
+                                add_log(f"Безубыток LONG {lbl} -> ${pos['stop_price']:,.2f}")
+                                notify(f"🛡 *БЕЗУБЫТОК `{lbl}` (LONG)*\nСтоп перенесён в плюс: `${pos['stop_price']:,.2f}`")
+
+                            if price >= entry * (1 + TAKE_PROFIT_PCT) or price <= pos['stop_price']:
+                                order = close_position(symbol, "LONG", amt)
+                                if order.get("code") == 0:
+                                    profit = (price - entry) * amt
+                                    pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'breakeven': False})
+                                    state['trades_count'] += 1
+                                    state['total_profit_vst'] += profit
+                                    tag = "💰 *ТЕЙК-ПРОФИТ*" if profit > 0 else "🛑 *СТОП-ЛОСС*"
+                                    add_log(f"CLOSE LONG {lbl} (${price:,.2f}): {profit:+.2f} VST")
+                                    notify(f"{tag} LONG `{lbl}`\nВыход: `${price:,.2f}` | Результат: `{profit:+.2f} VST`")
+
+                        elif pos['side'] == 'SHORT':
+                            pnl_pct = (entry - price) / entry
+                            if not pos['breakeven'] and pnl_pct >= BREAKEVEN_TRIGGER:
+                                pos['stop_price'] = entry * 0.9985
+                                pos['breakeven'] = True
+                                add_log(f"Безубыток SHORT {lbl} -> ${pos['stop_price']:,.2f}")
+                                notify(f"🛡 *БЕЗУБЫТОК `{lbl}` (SHORT)*\nСтоп перенесён в плюс: `${pos['stop_price']:,.2f}`")
+
+                            if price <= entry * (1 - TAKE_PROFIT_PCT) or price >= pos['stop_price']:
+                                order = close_position(symbol, "SHORT", amt)
+                                if order.get("code") == 0:
+                                    profit = (entry - price) * amt
+                                    pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'breakeven': False})
+                                    state['trades_count'] += 1
+                                    state['total_profit_vst'] += profit
+                                    tag = "💰 *ТЕЙК-ПРОФИТ*" if profit > 0 else "🛑 *СТОП-ЛОСС*"
+                                    add_log(f"CLOSE SHORT {lbl} (${price:,.2f}): {profit:+.2f} VST")
+                                    notify(f"{tag} SHORT `{lbl}`\nВыход: `${price:,.2f}` | Результат: `{profit:+.2f} VST`")
                 except Exception as e:
                     print(symbol, e)
         time.sleep(60)
@@ -142,76 +186,5 @@ def trading_loop():
 def main_keyboard():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
     kb.row("▶️ Старт торговли", "⏸ Стоп торговли")
-    kb.row("💼 Баланс и позиции", "📊 Курсы BTC / ETH / SOL")
-    kb.row("⚙️ Настройки стратегии")
+    kb.row("💼 Баланс и позиции", "🧠 Теханализ (EMA + RSI)")
     return kb
-
-@bot.message_handler(commands=['start'])
-def handle_start(m):
-    state['chat_id'] = m.chat.id
-    bot.send_message(m.chat.id, "🤖 *Digital Arbitrage AI — Pro*\nСинхронизация с биржей включена.", parse_mode='Markdown', reply_markup=main_keyboard())
-
-@bot.message_handler(func=lambda m: m.text == "⚙️ Настройки стратегии")
-def handle_settings_info(m):
-    bot.send_message(
-        m.chat.id,
-        f"⚙️ *Текущие настройки стратегии:*\n"
-        f"• Откат для покупки (`drop`): `{state['buy_drop_pct']*100:.2f}%`\n"
-        f"• Цель прибыли (`tp`): `{state['take_profit_pct']*100:.2f}%`\n"
-        f"• Стоп-лосс (`sl`): `{state['stop_loss_pct']*100:.2f}%`\n\n"
-        f"*Как изменить прямо отсюда:*\n"
-        f"`/set drop 0.25` — купить при падении на 0.25%\n"
-        f"`/set tp 0.5` — продать при росте на 0.5%\n"
-        f"`/set sl 1.2` — стоп-лосс при падении на 1.2%",
-        parse_mode='Markdown'
-    )
-
-@bot.message_handler(commands=['set'])
-def handle_set_param(m):
-    parts = m.text.split()
-    if len(parts) != 3:
-        bot.send_message(m.chat.id, "⚠️ Формат: `/set drop 0.3` (или `tp` / `sl`)", parse_mode='Markdown')
-        return
-    param, val_str = parts[1].lower(), parts[2].replace(',', '.')
-    try:
-        val = float(val_str) / 100.0
-        if val <= 0 or val > 0.5:
-            raise ValueError()
-        if param == 'drop':
-            state['buy_drop_pct'] = val
-            name = "Откат для покупки"
-        elif param == 'tp':
-            state['take_profit_pct'] = val
-            name = "Тейк-профит"
-        elif param == 'sl':
-            state['stop_loss_pct'] = val
-            name = "Стоп-лосс"
-        else:
-            bot.send_message(m.chat.id, "⚠️ Доступные параметры: `drop`, `tp`, `sl`", parse_mode='Markdown')
-            return
-        add_log(f"Изменен параметр {param} -> {val*100:.2f}%")
-        bot.send_message(m.chat.id, f"✅ *{name}* обновлен: `{val*100:.2f}%`", parse_mode='Markdown')
-    except Exception:
-        bot.send_message(m.chat.id, "⚠️ Укажите число от `0.05` до `50` (например: `/set tp 0.5`)", parse_mode='Markdown')
-
-@bot.message_handler(func=lambda m: m.text == "▶️ Старт торговли")
-def handle_run(m):
-    state['chat_id'] = m.chat.id
-    state['is_running'] = True
-    for s in COINS: state['positions'][s]['recent_high'] = 0.0
-    add_log("Торговля запущена.")
-    bot.send_message(m.chat.id, "✅ *Автоторговля ЗАПУЩЕНА* по BTC, ETH и SOL!", parse_mode='Markdown')
-
-@bot.message_handler(func=lambda m: m.text == "⏸ Стоп торговли")
-def handle_stop(m):
-    state['is_running'] = False
-    add_log("Торговля остановлена.")
-    bot.send_message(m.chat.id, "⏸ *Автоторговля ОСТАНОВЛЕНА.*", parse_mode='Markdown')
-
-@bot.message_handler(func=lambda m: m.text == "💼 Баланс и позиции")
-def handle_balance(m):
-    state['chat_id'] = m.chat.id
-    sync_positions_from_exchange()
-    try: bal = f"{get_vst_balance():,.2f}"
-    except Exception as e: bal = f"Ошибка ({e})"
-    st = "🟢 Работает" if state['is_running'] else "🔴 На паузе"
