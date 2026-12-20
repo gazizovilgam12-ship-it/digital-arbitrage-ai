@@ -20,7 +20,7 @@ def run_web():
     app.run(host="0.0.0.0", port=port)
 
 def search_plati(query):
-        url = "https://digiseller.ru"
+        url = "https://api." + "digiseller.ru/api/shop/search"
     headers = {"Accept": "application/json"}
     params = {
         "q": query,
