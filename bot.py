@@ -21,29 +21,33 @@ def run_web():
 
 def search_plati(query):
     url = "https://digiseller.ru"
+    headers = {"Accept": "application/json"}
     params = {
-        "seller_id": 0,
         "q": query,
         "lang": "ru-RU",
         "rows": 5,
-        "order": "price_asc"
+        "order": "price_asc",
+        "currency": "RUR"
     }
     try:
-        res = requests.get(url, params=params, timeout=10).json()
-        items = res.get("products", [])
+        r = requests.get(url, params=params, headers=headers, timeout=10)
+        if r.status_code != 200:
+            return f"Сервер каталога временно недоступен (код {r.status_code})."
+        res = r.json()
+        items = res.get("products") or res.get("product") or []
         if not items:
-            return "Ничего не найдено по запросу."
+            return f"По запросу «{query}» ничего не найдено."
         
-        text = f"🔎 Реальные цены на Plati.Market по запросу «{query}»:\n\n"
-        for item in items:
-            name = item.get("name", "Товар")[:45]
-            price = item.get("price_rub", item.get("price", "?"))
+        text = f"🔎 Реальные цены на Plati.Market («{query}»):\n\n"
+        for item in items[:5]:
+            name = str(item.get("name", "Товар"))[:45]
+            price = item.get("price_rub") or item.get("price") or "?"
             item_id = item.get("id")
-            link = f"https://plati.market{item_id}"
+            link = f"https://plati.market/itm/{item_id}"
             text += f"• {price} ₽ — {name}\n{link}\n\n"
         return text
     except Exception as e:
-        return f"Ошибка при запросе к API: {e}"
+        return f"Не удалось получить данные: {e}"
 
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
