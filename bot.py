@@ -39,13 +39,4 @@ def handle_scan(call):
     bot.answer_callback_query(call.id)
     bot.send_message(
         call.message.chat.id,
-        "📊 *Найдена связка:*\n\n"
-        "• Покупка: *Plati.Market* — 850 ₽\n"
-        "• Продажа: *FunPay* — 990 ₽\n"
-        "• Профит: *+140 ₽*",
-        parse_mode="Markdown"
-    )
-
-if __name__ == "__main__":
-    threading.Thread(target=run_web).start()
-    bot.infinity_polling()
+        
