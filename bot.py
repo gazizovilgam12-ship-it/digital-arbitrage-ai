@@ -1,10 +1,4 @@
-import os
-import time
-import hmac
-import hashlib
-import threading
-import requests
-import telebot
+import os, time, hmac, hashlib, threading, requests, telebot
 from telebot import types
 from flask import Flask, jsonify
 
@@ -15,7 +9,6 @@ ADMIN_CHAT_ID = (os.environ.get("ADMIN_CHAT_ID") or "").strip()
 
 bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
-
 BASE_URL = "".join(["https", "://", "open-api-vst", ".", "bingx", ".", "com"])
 
 COINS = {
@@ -34,37 +27,25 @@ state = {
     'trades_count': 0,
     'total_profit_vst': 0.0,
     'recent_logs': [],
-    'positions': {
-        sym: {'in_position': False, 'entry_price': 0.0, 'recent_high': 0.0, 'last_price': 0.0}
-        for sym in COINS
-    }
+    'positions': {s: {'in_position': False, 'entry_price': 0.0, 'recent_high': 0.0, 'last_price': 0.0} for s in COINS}
 }
 
 def add_log(msg):
-    timestamp = time.strftime("%H:%M:%S")
-    state['recent_logs'].insert(0, f"[{timestamp}] {msg}")
+    state['recent_logs'].insert(0, f"[{time.strftime('%H:%M:%S')}] {msg}")
     state['recent_logs'] = state['recent_logs'][:15]
 
 def bingx_request(method, path, params=None, signed=False):
-    if params is None:
-        params = {}
+    params = params or {}
     headers = {"X-BX-APIKEY": BINGX_API_KEY}
-
     if signed:
         params["timestamp"] = int(time.time() * 1000)
-        query_string = "&".join(f"{k}={params[k]}" for k in sorted(params.keys()))
-        signature = hmac.new(
-            BINGX_SECRET_KEY.encode("utf-8"),
-            query_string.encode("utf-8"),
-            hashlib.sha256
-        ).hexdigest()
-        url = f"{BASE_URL}{path}?{query_string}&signature={signature}"
+        qs = "&".join(f"{k}={params[k]}" for k in sorted(params.keys()))
+        sig = hmac.new(BINGX_SECRET_KEY.encode(), qs.encode(), hashlib.sha256).hexdigest()
+        url = f"{BASE_URL}{path}?{qs}&signature={sig}"
     else:
-        query_string = "&".join(f"{k}={params[k]}" for k in params)
-        url = f"{BASE_URL}{path}?{query_string}" if query_string else f"{BASE_URL}{path}"
-
-    resp = requests.request(method, url, headers=headers, timeout=10)
-    return resp.json()
+        qs = "&".join(f"{k}={params[k]}" for k in params)
+        url = f"{BASE_URL}{path}?{qs}" if qs else f"{BASE_URL}{path}"
+    return requests.request(method, url, headers=headers, timeout=10).json()
 
 def get_price(symbol):
     data = bingx_request("GET", "/openApi/swap/v2/quote/ticker", {"symbol": symbol})
@@ -77,21 +58,15 @@ def get_price(symbol):
 def get_vst_balance():
     data = bingx_request("GET", "/openApi/swap/v2/user/balance", signed=True)
     if data.get("code") == 0:
-        bal_info = data.get("data", {})
-        if isinstance(bal_info, dict) and "balance" in bal_info:
-            return float(bal_info['balance'].get('availableMargin', 0))
-        if isinstance(bal_info, list) and len(bal_info) > 0:
-            return float(bal_info[0].get('availableMargin', 0))
+        b = data.get("data", {})
+        if isinstance(b, dict) and "balance" in b:
+            return float(b['balance'].get('availableMargin', 0))
+        if isinstance(b, list) and b:
+            return float(b[0].get('availableMargin', 0))
     raise Exception(data.get("msg", str(data)))
 
 def place_market_order(symbol, side, quantity):
-    params = {
-        "symbol": symbol,
-        "side": side,
-        "positionSide": "LONG",
-        "type": "MARKET",
-        "quantity": quantity
-    }
+    params = {"symbol": symbol, "side": side, "positionSide": "LONG", "type": "MARKET", "quantity": quantity}
     res = bingx_request("POST", "/openApi/swap/v2/trade/order", params, signed=True)
     if res.get("code") == 109400:
         params["positionSide"] = "BOTH"
@@ -99,77 +74,45 @@ def place_market_order(symbol, side, quantity):
     return res
 
 def notify(text):
-    print(text)
     if state['chat_id']:
         try:
             bot.send_message(state['chat_id'], text, parse_mode='Markdown')
         except Exception as e:
-            print(f"Ошибка отправки в Telegram: {e}")
+            print(e)
 
 def trading_loop():
     if state['is_running'] and state['chat_id']:
         notify("🔄 *Сервер запущен!* Автоторговля по BTC, ETH и SOL активна 24/7.")
         add_log("Сервер запущен, автоторговля активна.")
-
     while True:
         if state['is_running']:
             for symbol, cfg in COINS.items():
                 try:
-                    current_price = get_price(symbol)
+                    price = get_price(symbol)
                     pos = state['positions'][symbol]
-                    amount = cfg["amount"]
-                    label = cfg["label"]
-
-                    if pos['recent_high'] == 0.0 or current_price > pos['recent_high']:
-                        pos['recent_high'] = current_price
-
+                    amt, lbl = cfg["amount"], cfg["label"]
+                    if pos['recent_high'] == 0.0 or price > pos['recent_high']:
+                        pos['recent_high'] = price
                     if not pos['in_position']:
-                        target_buy = pos['recent_high'] * (1 - BUY_DROP_PCT)
-                        if current_price <= target_buy:
-                            order = place_market_order(symbol, "BUY", amount)
+                        if price <= pos['recent_high'] * (1 - BUY_DROP_PCT):
+                            order = place_market_order(symbol, "BUY", amt)
                             if order.get("code") == 0:
-                                pos['in_position'] = True
-                                pos['entry_price'] = current_price
-                                add_log(f"BUY {label} по ${current_price:,.2f}")
-                                notify(
-                                    f"🟢 *ДЕМО-ПОКУПКА {label} (LONG)*\n"
-                                    f"Цена входа: `${current_price:,.2f}`\n"
-                                    f"Объем: `{amount} {label}`\n"
-                                    f"Цель прибыли (+0.4%): `${current_price * (1 + TAKE_PROFIT_PCT):,.2f}`\n"
-                                    f"Стоп-лосс (-1.0%): `${current_price * (1 - STOP_LOSS_PCT):,.2f}`"
-                                )
-                            else:
-                                add_log(f"Ошибка BUY {label}: {order.get('msg')}")
+                                pos['in_position'], pos['entry_price'] = True, price
+                                add_log(f"BUY {lbl} по ${price:,.2f}")
+                                notify(f"🟢 *ДЕМО-ПОКУПКА {lbl}*\nВход: `${price:,.2f}` | Объем: `{amt} {lbl}`\nЦель: `${price*(1+TAKE_PROFIT_PCT):,.2f}` | Стоп: `${price*(1-STOP_LOSS_PCT):,.2f}`")
                     else:
-                        take_profit_price = pos['entry_price'] * (1 + TAKE_PROFIT_PCT)
-                        stop_loss_price = pos['entry_price'] * (1 - STOP_LOSS_PCT)
-
-                        if current_price >= take_profit_price or current_price <= stop_loss_price:
-                            order = place_market_order(symbol, "SELL", amount)
+                        if price >= pos['entry_price'] * (1 + TAKE_PROFIT_PCT) or price <= pos['entry_price'] * (1 - STOP_LOSS_PCT):
+                            order = place_market_order(symbol, "SELL", amt)
                             if order.get("code") == 0:
-                                profit = (current_price - pos['entry_price']) * amount
-                                pos['in_position'] = False
-                                pos['entry_price'] = 0.0
-                                pos['recent_high'] = current_price
+                                profit = (price - pos['entry_price']) * amt
+                                pos['in_position'], pos['entry_price'], pos['recent_high'] = False, 0.0, price
                                 state['trades_count'] += 1
                                 state['total_profit_vst'] += profit
-
-                                is_win = profit >= 0
-                                title = "💰 *ДЕМО-ПРОДАЖА (ТЕЙК-ПРОФИТ)*" if is_win else "🛑 *ДЕМО-ПРОДАЖА (СТОП-ЛОСС)*"
-                                sign = "+" if is_win else ""
-                                add_log(f"SELL {label} по ${current_price:,.2f} ({sign}{profit:.2f} VST)")
-                                notify(
-                                    f"{title}\n"
-                                    f"Монета: `{label}`\n"
-                                    f"Цена выхода: `${current_price:,.2f}`\n"
-                                    f"Результат: `{sign}{profit:.2f} VST`\n"
-                                    f"Всего закрыто сделок: `{state['trades_count']}`"
-                                )
-                            else:
-                                add_log(f"Ошибка SELL {label}: {order.get('msg')}")
+                                title = "💰 *ТЕЙК-ПРОФИТ*" if profit >= 0 else "🛑 *СТОП-ЛОСС*"
+                                add_log(f"SELL {lbl} по ${price:,.2f} ({profit:+.2f} VST)")
+                                notify(f"{title} `{lbl}`\nВыход: `${price:,.2f}` | Итог: `{profit:+.2f} VST`\nСделок: `{state['trades_count']}`")
                 except Exception as e:
-                    print(f"Ошибка по {symbol}: {e}")
-
+                    print(symbol, e)
         time.sleep(60)
 
 def main_keyboard():
@@ -179,68 +122,53 @@ def main_keyboard():
     return kb
 
 @bot.message_handler(commands=['start'])
-def handle_start(message):
-    state['chat_id'] = message.chat.id
-    bot.send_message(
-        message.chat.id,
-        f"🤖 *Digital Arbitrage AI — Pro Демо-трейдинг*\n\n"
-        f"Ваш Chat ID: `{message.chat.id}`\n"
-        f"Активные пары: `BTC`, `ETH`, `SOL` (Тейк: +0.4%, Стоп: -1.0%).",
-        parse_mode='Markdown',
-        reply_markup=main_keyboard()
-    )
+def handle_start(m):
+    state['chat_id'] = m.chat.id
+    bot.send_message(m.chat.id, f"🤖 *Digital Arbitrage AI — Pro*\nChat ID: `{m.chat.id}`\nМонеты: `BTC`, `ETH`, `SOL`", parse_mode='Markdown', reply_markup=main_keyboard())
 
 @bot.message_handler(func=lambda m: m.text == "▶️ Старт торговли")
-def handle_run(message):
-    state['chat_id'] = message.chat.id
-    if not state['is_running']:
-        state['is_running'] = True
-        for sym in COINS:
-            state['positions'][sym]['recent_high'] = 0.0
-        add_log("Торговля запущена вручную.")
-        bot.send_message(message.chat.id, "✅ *Автоторговля ЗАПУЩЕНА* по BTC, ETH и SOL!", parse_mode='Markdown')
-    else:
-        bot.send_message(message.chat.id, "ℹ️ Торговля уже запущена.")
+def handle_run(m):
+    state['chat_id'] = m.chat.id
+    state['is_running'] = True
+    for s in COINS: state['positions'][s]['recent_high'] = 0.0
+    add_log("Торговля запущена.")
+    bot.send_message(m.chat.id, "✅ *Автоторговля ЗАПУЩЕНА* по BTC, ETH и SOL!", parse_mode='Markdown')
 
 @bot.message_handler(func=lambda m: m.text == "⏸ Стоп торговли")
-def handle_stop(message):
+def handle_stop(m):
     state['is_running'] = False
-    add_log("Торговля остановлена вручную.")
-    bot.send_message(message.chat.id, "⏸ *Автоторговля ОСТАНОВЛЕНА.*", parse_mode='Markdown')
+    add_log("Торговля остановлена.")
+    bot.send_message(m.chat.id, "⏸ *Автоторговля ОСТАНОВЛЕНА.*", parse_mode='Markdown')
 
 @bot.message_handler(func=lambda m: m.text == "💼 Баланс и позиции")
-def handle_balance(message):
-    state['chat_id'] = message.chat.id
-    try:
-        bal = f"{get_vst_balance():,.2f}"
-    except Exception as e:
-        bal = f"Ошибка ({e})"
-
-    status_text = "🟢 Работает" if state['is_running'] else "🔴 На паузе"
-    pos_lines = []
-    for sym, cfg in COINS.items():
-        p = state['positions'][sym]
-        if p['in_position']:
-            pos_lines.append(f"• {cfg['label']}: 🟢 В сделке по `${p['entry_price']:,.2f}`")
-        else:
-            pos_lines.append(f"• {cfg['label']}: ⚪ Ожидает откат")
-
-    bot.send_message(
-        message.chat.id,
-        f"💼 *Состояние демо-счета BingX:*\n"
-        f"• Доступно: `{bal}` VST\n"
-        f"• Статус бота: {status_text}\n"
-        f"• Закрыто сделок: `{state['trades_count']}`\n"
-        f"• Итоговая прибыль: `{state['total_profit_vst']:+.2f} VST`\n\n"
-        f"*Позиции по монетам:*\n" + "\n".join(pos_lines),
-        parse_mode='Markdown'
-    )
+def handle_balance(m):
+    state['chat_id'] = m.chat.id
+    try: bal = f"{get_vst_balance():,.2f}"
+    except Exception as e: bal = f"Ошибка ({e})"
+    st = "🟢 Работает" if state['is_running'] else "🔴 На паузе"
+    lines = [f"• {c['label']}: {'🟢 В сделке по $'+str(round(state['positions'][s]['entry_price'],2)) if state['positions'][s]['in_position'] else '⚪ Ожидает откат'}" for s, c in COINS.items()]
+    bot.send_message(m.chat.id, f"💼 *Демо-счет BingX:*\n• Доступно: `{bal}` VST\n• Статус: {st}\n• Сделок: `{state['trades_count']}` | Прибыль: `{state['total_profit_vst']:+.2f} VST`\n\n" + "\n".join(lines), parse_mode='Markdown')
 
 @bot.message_handler(func=lambda m: m.text == "📊 Курсы BTC / ETH / SOL")
-def handle_price(message):
+def handle_price(m):
     lines = []
-    for sym, cfg in COINS.items():
-        try:
-            price = get_price(sym)
-            lines.append(f"• *{cfg['label']}:* `${price:,.2f}`")
-        except Exception as e:
+    for s, c in COINS.items():
+        try: lines.append(f"• *{c['label']}:* `${get_price(s):,.2f}`")
+        except Exception as e: lines.append(f"• *{c['label']}:* ошибка ({e})")
+    bot.send_message(m.chat.id, "📈 *Цены BingX:*\n" + "\n".join(lines), parse_mode='Markdown')
+
+@app.route('/')
+def index(): return "Digital Arbitrage AI Bot is running 24/7!"
+
+@app.route('/api/stats')
+def api_stats():
+    try: bal = get_vst_balance()
+    except Exception: bal = None
+    r = jsonify({"is_running": state['is_running'], "balance_vst": bal, "trades_count": state['trades_count'], "total_profit_vst": round(state['total_profit_vst'], 2), "positions": state['positions'], "logs": state['recent_logs']})
+    r.headers.add("Access-Control-Allow-Origin", "*")
+    return r
+
+if __name__ == '__main__':
+    threading.Thread(target=lambda: app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000))), daemon=True).start()
+    threading.Thread(target=trading_loop, daemon=True).start()
+    bot.infinity_polling(skip_pending=True)
