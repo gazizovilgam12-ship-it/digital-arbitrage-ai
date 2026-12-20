@@ -16,8 +16,8 @@ BINGX_SECRET_KEY = (os.environ.get("BINGX_SECRET_KEY") or "").strip()
 bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
 
-# Официальный адрес демо-сервера BingX (VST)
-BASE_URL = "https://" + "https://bingx.com"
+# Официальный адрес демо-сервера BingX (собираем безопасно без автозамены)
+BASE_URL = "".join(["https", "://", "open-api-vst", ".", "bingx", ".", "com"])
 
 # --- 2. ПАРАМЕТРЫ СТРАТЕГИИ ---
 SYMBOL = "BTC-USDT"
