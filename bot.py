@@ -1,12 +1,13 @@
 import os
 import threading
+import requests
 from flask import Flask
 import telebot
 from telebot import types
 
 TOKEN = os.environ.get("BOT_TOKEN")
 SITE_URL = "https://onrender.com"
-SITE_URL = "https://onrender.com"
+
 bot = telebot.TeleBot(TOKEN)
 app = Flask(__name__)
 
@@ -18,25 +19,62 @@ def run_web():
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
 
+def search_plati(query):
+    url = "https://digiseller.ru"
+    params = {
+        "seller_id": 0,
+        "q": query,
+        "lang": "ru-RU",
+        "rows": 5,
+        "order": "price_asc"
+    }
+    try:
+        res = requests.get(url, params=params, timeout=10).json()
+        items = res.get("products", [])
+        if not items:
+            return "Ничего не найдено по запросу."
+        
+        text = f"🔎 Реальные цены на Plati.Market по запросу «{query}»:\n\n"
+        for item in items:
+            name = item.get("name", "Товар")[:45]
+            price = item.get("price_rub", item.get("price", "?"))
+            item_id = item.get("id")
+            link = f"https://plati.market{item_id}"
+            text += f"• {price} ₽ — {name}\n{link}\n\n"
+        return text
+    except Exception as e:
+        return f"Ошибка при запросе к API: {e}"
+
 @bot.message_handler(commands=['start'])
 def send_welcome(message):
     markup = types.InlineKeyboardMarkup()
     btn_site = types.InlineKeyboardButton("🌐 Открыть сайт", url=SITE_URL)
-    btn_scan = types.InlineKeyboardButton("🔍 Поиск связок", callback_data="scan")
+    btn_robux = types.InlineKeyboardButton("💎 Найти Robux", callback_data="q_Robux")
+    btn_steam = types.InlineKeyboardButton("🎮 Найти Steam", callback_data="q_Steam")
     markup.add(btn_site)
-    markup.add(btn_scan)
+    markup.add(btn_robux, btn_steam)
 
     bot.send_message(
         message.chat.id,
-        "👋 *Добро пожаловать в Digital Arbitrage AI!*\n\n"
-        "Выберите действие ниже:",
-        parse_mode="Markdown",
+        "👋 Digital Arbitrage AI — Легальный сканер\n\n"
+        "Подключен каталог Plati.Market.\n"
+        "Нажми кнопку ниже или напиши название любой игры или валюты:",
         reply_markup=markup
     )
 
-@bot.callback_query_handler(func=lambda call: call.data == "scan")
-def handle_scan(call):
-    bot.answer_callback_query(call.id)
-    bot.send_message(
-        call.message.chat.id,
-        
+@bot.callback_query_handler(func=lambda call: call.data.startswith("q_"))
+def handle_quick_search(call):
+    bot.answer_callback_query(call.id, "Ищу актуальные цены...")
+    query = call.data.replace("q_", "")
+    result = search_plati(query)
+    bot.send_message(call.message.chat.id, result, disable_web_page_preview=True)
+
+@bot.message_handler(func=lambda message: True)
+def handle_text_search(message):
+    msg = bot.send_message(message.chat.id, "⏳ Проверяю реальные цены в каталоге...")
+    result = search_plati(message.text)
+    bot.edit_message_text(result, message.chat.id, msg.message_id, disable_web_page_preview=True)
+
+if __name__ == "__main__":
+    threading.Thread(target=run_web).start()
+    bot.infinity_polling()
