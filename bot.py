@@ -43,8 +43,7 @@ def sync_positions():
             for item in d.get("data", []):
                 sym, amt = item.get("symbol"), float(item.get("positionAmt", 0))
                 if sym in COINS and abs(amt) > 0:
-                    side = "LONG" if amt > 0 else "SHORT"
-                    active[sym] = (side, float(item.get("avgPrice", 0)))
+                    active[sym] = ("LONG" if amt > 0 else "SHORT", float(item.get("avgPrice", 0)))
             for sym in COINS:
                 pos = state['positions'][sym]
                 if sym in active and not pos['in_position']:
@@ -93,14 +92,14 @@ def check_daily_report():
         state['last_report_date'] = today_str
         try: bal = f"{get_bal():,.2f} {UNIT}"
         except Exception: bal = "н/д"
-        send(f"📅 *ЕЖЕДНЕВНЫЙ ОТЧЁТ (21:00 МСК)*\n• Сделок за сутки: `{state['daily_trades']}`\n• Итог дня: `{state['daily_profit']:+.2f} {UNIT}`\n• Баланс: `{bal}`")
+        send(f"📅 *ЕЖЕДНЕВНЫЙ ОТЧЁТ (21:00 МСК)*\n• Сделок: `{state['daily_trades']}` | Итог: `{state['daily_profit']:+.2f} {UNIT}`\n• Баланс: `{bal}`")
         state['daily_trades'], state['daily_profit'] = 0, 0.0
 
 def loop():
     sync_positions()
     if state['is_running'] and state['chat_id']:
         opened = [COINS[s]['label'] for s in COINS if state['positions'][s]['in_position']]
-        note = f"\nПодхвачены открытые сделки: `{', '.join(opened)}`" if opened else ""
+        note = f"\nПодхвачены сделки: `{', '.join(opened)}`" if opened else ""
         send(f"🧠 *Pro v2.2 ({MODE}) запущен!*{note}")
         log(f"Pro v2.2 ({MODE}) запущен.")
     while True:
