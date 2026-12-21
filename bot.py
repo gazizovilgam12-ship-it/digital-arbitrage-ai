@@ -1,15 +1,30 @@
-import os, time, threading, telebot
-from flask import Flask
+import os, time, threading, hmac, telebot
+from flask import Flask, request, jsonify
 from strategy import bingx_req
-from ui import get_keyboard, format_analytics, format_ta, make_stats_json
+from ui import get_keyboard, format_analytics, format_ta, make_stats_json, clean
 from engine import sync_positions, run_engine
+
+VERSION = "Pro v2.3"
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 KEY = (os.environ.get("BINGX_API_KEY") or "").strip()
 SEC = (os.environ.get("BINGX_SECRET_KEY") or "").strip()
 ADMIN = (os.environ.get("ADMIN_CHAT_ID") or "").strip()
 MODE = (os.environ.get("TRADING_MODE") or "DEMO").strip().upper()
+PANEL_TOKEN = (os.environ.get("PANEL_TOKEN") or "").strip()
 UNIT = "USDT" if MODE == "REAL" else "VST"
+
+ADMIN_ID = int(ADMIN) if ADMIN.isdigit() else None
+if ADMIN_ID is None:
+    print("ВНИМАНИЕ: ADMIN_CHAT_ID не задан, бот никому не отвечает!")
+
+_as = (os.environ.get("AUTOSTART") or "").strip().lower()
+if _as in ("1", "true", "yes"):
+    AUTOSTART = True
+elif _as in ("0", "false", "no"):
+    AUTOSTART = False
+else:
+    AUTOSTART = (MODE != "REAL")   # DEMO стартует сам, REAL только вручную
 
 bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
@@ -22,26 +37,43 @@ COINS = {
 CFG = {'sl': 0.008, 'tp': 0.016, 'be': 0.007, 'atr': 0.22}
 
 state = {
-    'chat_id': int(ADMIN) if ADMIN.isdigit() else None,
-    'is_running': True if ADMIN.isdigit() else False,
+    'chat_id': ADMIN_ID,
+    'is_running': bool(AUTOSTART and ADMIN_ID is not None),
     'trades_count': 0, 'wins': 0, 'losses': 0,
     'total_profit': 0.0, 'daily_trades': 0, 'daily_profit': 0.0,
-    'last_report_date': "", 'coin_stats': {'BTC': 0.0, 'ETH': 0.0, 'SOL': 0.0},
+    'last_report_date': "", 'coin_stats': {c['label']: 0.0 for c in COINS.values()},
     'recent_logs': [],
-    'positions': {s: {'in_position': False, 'side': None, 'entry_price': 0.0, 'stop': 0.0, 'be': False, 'last_price': 0.0, 'rsi': 50.0, 'atr': 0.0} for s in COINS}
+    'positions': {s: {'in_position': False, 'side': None, 'entry_price': 0.0, 'stop': 0.0,
+                      'be': False, 'last_price': 0.0, 'rsi': 50.0, 'atr': 0.0} for s in COINS}
 }
+
+_warned_users = set()
+
 
 def log(msg):
     state['recent_logs'].insert(0, f"[{time.strftime('%H:%M:%S')}] {msg}")
     state['recent_logs'] = state['recent_logs'][:20]
 
-def get_bal():
+
+def get_bal_info():
+    """Возвращает (эквити, доступная маржа)."""
     d = bingx_req(KEY, SEC, "GET", "/openApi/swap/v2/user/balance", signed=True, mode=MODE)
     if d.get("code") == 0:
         b = d.get("data", {})
-        if isinstance(b, dict) and "balance" in b: return float(b['balance'].get('availableMargin', 0))
-        if isinstance(b, list) and b: return float(b[0].get('availableMargin', 0))
+        if isinstance(b, dict) and "balance" in b:
+            b = b["balance"]
+        elif isinstance(b, list) and b:
+            b = b[0]
+        if isinstance(b, dict):
+            avail = float(b.get('availableMargin', 0) or 0)
+            equity = float(b.get('equity') or b.get('balance') or avail)
+            return equity, avail
     raise Exception(d.get("msg", str(d)))
+
+
+def get_bal():
+    return get_bal_info()[0]
+
 
 def order(symbol, side, direction, qty):
     p = {"symbol": symbol, "side": side, "positionSide": direction, "type": "MARKET", "quantity": qty}
@@ -51,51 +83,112 @@ def order(symbol, side, direction, qty):
         r = bingx_req(KEY, SEC, "POST", "/openApi/swap/v2/trade/order", p, signed=True, mode=MODE)
     return r
 
+
 def send(txt):
-    if state['chat_id']:
-        try: bot.send_message(state['chat_id'], txt, parse_mode='Markdown')
-        except Exception as e: print(e)
+    if not state['chat_id']:
+        return
+    try:
+        bot.send_message(state['chat_id'], txt, parse_mode='Markdown')
+    except Exception as e:
+        print("send:", e)
+        try:
+            bot.send_message(state['chat_id'], txt.replace("*", "").replace("`", "").replace("_", " "))
+        except Exception as e2:
+            print("send plain:", e2)
 
-@bot.message_handler(commands=['start'])
+
+def admin_only(m):
+    return ADMIN_ID is not None and m.chat.id == ADMIN_ID
+
+
+@bot.message_handler(commands=['start'], func=admin_only)
 def cmd_start(m):
-    state['chat_id'] = m.chat.id
-    bot.send_message(m.chat.id, f"🧠 *Digital Arbitrage AI — Pro v2.2 ({MODE})*", parse_mode='Markdown', reply_markup=get_keyboard())
+    warn = "\n⚠️ *РЕАЛЬНЫЙ СЧЁТ!*" if MODE == "REAL" else ""
+    st = "включена" if state['is_running'] else "на паузе (нажми ▶️ Старт торговли)"
+    bot.send_message(m.chat.id, f"🧠 *Digital Arbitrage AI — {VERSION} ({MODE})*{warn}\nТорговля: {st}",
+                     parse_mode='Markdown', reply_markup=get_keyboard())
 
-@bot.message_handler(func=lambda m: m.text == "▶️ Старт торговли")
+
+@bot.message_handler(func=lambda m: admin_only(m) and m.text == "▶️ Старт торговли")
 def cmd_run(m):
-    state['chat_id'], state['is_running'] = m.chat.id, True
-    bot.send_message(m.chat.id, "✅ *Pro-торговля ЗАПУЩЕНА!*", parse_mode='Markdown')
+    state['is_running'] = True
+    bot.send_message(m.chat.id, "✅ *Торговля ЗАПУЩЕНА.* Бот ищет новые входы.", parse_mode='Markdown')
 
-@bot.message_handler(func=lambda m: m.text == "⏸ Стоп торговли")
+
+@bot.message_handler(func=lambda m: admin_only(m) and m.text == "⏸ Стоп торговли")
 def cmd_stop(m):
     state['is_running'] = False
-    bot.send_message(m.chat.id, "⏸ *Торговля ОСТАНОВЛЕНА.*", parse_mode='Markdown')
+    bot.send_message(m.chat.id,
+                     "⏸ *Новые входы остановлены.*\nОткрытые позиции продолжают сопровождаться: стоп, тейк и безубыток работают.",
+                     parse_mode='Markdown')
 
-@bot.message_handler(func=lambda m: m.text == "💼 Баланс и позиции")
+
+@bot.message_handler(func=lambda m: admin_only(m) and m.text == "💼 Баланс и позиции")
 def cmd_bal(m):
-    state['chat_id'] = m.chat.id
     sync_positions(state, COINS, KEY, SEC, MODE, CFG['sl'])
-    try: bal = f"{get_bal():,.2f}"
-    except Exception as e: bal = f"Ошибка ({e})"
-    st = "🟢 Работает" if state['is_running'] else "🔴 На паузе"
-    lines = [f"• {c['label']}: *{state['positions'][s]['side']}* по `${state['positions'][s]['entry_price']:,.2f}`" if state['positions'][s]['in_position'] else f"• {c['label']}: ⚪ Ждёт (RSI `{state['positions'][s]['rsi']}`, ATR `{state['positions'][s]['atr']}%`)" for s, c in COINS.items()]
-    bot.send_message(m.chat.id, f"💼 *Счёт BingX ({MODE}):*\n• Баланс: `{bal}` {UNIT} | {st}\n• Сделок: `{state['trades_count']}` | Прибыль: `{state['total_profit']:+.2f} {UNIT}`\n\n" + "\n".join(lines), parse_mode='Markdown')
+    try:
+        eq, av = get_bal_info()
+        bal = f"• Эквити: `{eq:,.2f}` {UNIT}\n• Доступно: `{av:,.2f}` {UNIT}"
+    except Exception as e:
+        bal = f"• Баланс: ошибка ({clean(e)})"
+    st = "🟢 Входы включены" if state['is_running'] else "⏸ Входы на паузе"
+    lines = []
+    for s, c in COINS.items():
+        p = state['positions'][s]
+        if p['in_position']:
+            be = " 🛡" if p['be'] else ""
+            lines.append(f"• {c['label']}: *{p['side']}* по `${p['entry_price']:,.2f}` | стоп `${p['stop']:,.2f}`{be}")
+        else:
+            lines.append(f"• {c['label']}: ⚪ Ждёт (RSI `{p['rsi']}`, ATR `{p['atr']}%`)")
+    bot.send_message(
+        m.chat.id,
+        f"💼 *Счёт BingX ({MODE}):* {st}\n{bal}\n"
+        f"• Сделок: `{state['trades_count']}` | Прибыль (оценка): `{state['total_profit']:+.2f} {UNIT}`\n\n"
+        + "\n".join(lines),
+        parse_mode='Markdown')
 
-@bot.message_handler(func=lambda m: m.text == "🧠 Теханализ (EMA + RSI + ATR)")
+
+@bot.message_handler(func=lambda m: admin_only(m) and m.text == "🧠 Теханализ (EMA + RSI + ATR)")
 def cmd_ta(m):
     bot.send_message(m.chat.id, format_ta(COINS, MODE, CFG['atr']), parse_mode='Markdown')
 
-@bot.message_handler(func=lambda m: m.text == "📈 Аналитика и Winrate")
+
+@bot.message_handler(func=lambda m: admin_only(m) and m.text == "📈 Аналитика и Winrate")
 def cmd_stats(m):
     bot.send_message(m.chat.id, format_analytics(state, UNIT), parse_mode='Markdown')
 
+
+@bot.message_handler(func=lambda m: True)
+def cmd_other(m):
+    if admin_only(m):
+        return
+    uid = m.chat.id
+    print("Чужой доступ:", uid)
+    try:
+        bot.send_message(uid, "⛔ Доступ закрыт.")
+    except Exception:
+        pass
+    if uid not in _warned_users:
+        _warned_users.add(uid)
+        send(f"🚨 Кто-то пытался написать боту. ID: `{uid}`. Доступ ему закрыт.")
+
+
 @app.route('/')
 def index():
-    return f"Digital Arbitrage AI Pro v2.2 ({MODE}) is running 24/7!"
+    return f"Digital Arbitrage AI {VERSION} ({MODE}) is running 24/7!"
+
 
 @app.route('/api/stats')
 def api_stats():
+    if PANEL_TOKEN:
+        given = request.args.get("key", "")
+        if not hmac.compare_digest(given.encode(), PANEL_TOKEN.encode()):
+            r = jsonify({"error": "unauthorized"})
+            r.status_code = 401
+            r.headers.add("Access-Control-Allow-Origin", "*")
+            return r
     return make_stats_json(state, get_bal)
+
 
 threading.Thread(target=lambda: app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000))), daemon=True).start()
 threading.Thread(target=run_engine, args=(state, COINS, KEY, SEC, MODE, UNIT, CFG, order, send, get_bal, log), daemon=True).start()
