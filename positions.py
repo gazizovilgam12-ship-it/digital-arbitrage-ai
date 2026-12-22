@@ -1,0 +1,140 @@
+import time
+import datetime
+from strategy import bingx_req, get_open_orders
+from protect import exchange_stop, cancel_all_cond, SL_T, TP_T
+
+FEE_RATE = 0.0005            # оценка комиссии за одну сторону (0.05%)
+COOLDOWN_SEC = 45 * 60       # пауза по монете после закрытия сделки
+MIN_HOLD_SEC = 120           # не считать позицию закрытой в первые 2 минуты
+_alerts = {}
+
+
+def clean(t):
+    """Убирает символы, ломающие Markdown в Telegram."""
+    return str(t).replace("_", " ").replace("*", "").replace("`", "'")[:200]
+
+
+def alert(send_fn, key, text, every=1800):
+    """Предупреждение не чаще чем раз в every секунд для одного key."""
+    now = time.time()
+    if now - _alerts.get(key, 0) >= every:
+        _alerts[key] = now
+        send_fn("⚠️ " + text)
+
+
+def msk_now():
+    return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)
+
+
+def calc_pnl(side, ep, px, amt):
+    gross = (px - ep) * amt if side == "LONG" else (ep - px) * amt
+    return gross - (ep + px) * amt * FEE_RATE
+
+
+def levels(side, ep, sl_pct, tp_pct):
+    """Возвращает (стоп, тейк) от цены входа."""
+    if side == "LONG":
+        return ep * (1 - sl_pct), ep * (1 + tp_pct)
+    return ep * (1 + sl_pct), ep * (1 - tp_pct)
+
+
+def record_trade(state, lbl, pnl):
+    state['trades_count'] += 1
+    state['daily_trades'] += 1
+    state['total_profit'] += pnl
+    state['daily_profit'] += pnl
+    state['coin_stats'][lbl] = state['coin_stats'].get(lbl, 0.0) + pnl
+    if pnl > 0:
+        state['wins'] += 1
+    else:
+        state['losses'] += 1
+
+
+def adopt(state, sym, side, ep, key, sec, mode, sl_pct):
+    """Подхватывает позицию, найденную на бирже. Если там уже стоит стоп, берёт его."""
+    stop, take = levels(side, ep, sl_pct, state.get('tp_pct', 0.016))
+    be = False
+    xs = exchange_stop(key, sec, mode, sym, side)
+    if xs:
+        stop = xs
+        be = (xs >= ep) if side == "LONG" else (xs <= ep)
+    state['positions'][sym].update({
+        'in_position': True, 'side': side, 'entry_price': ep, 'stop': stop,
+        'take': take, 'be': be, 'opened_ts': 0, 'prot': False, 'prot_fail': 0})
+
+
+def closed_outside(state, coins, sym, key, sec, mode):
+    """Позиция исчезла с биржи. Определяет по оставшемуся ордеру, был ли это стоп или тейк.
+    Возвращает False, если биржа не ответила (повторим в следующем цикле)."""
+    c = coins[sym]
+    lbl, amt = c['label'], c['amount']
+    pos = state['positions'][sym]
+    side, ep = pos['side'], pos['entry_price']
+    orders, raw = get_open_orders(key, sec, sym, mode)
+    if raw.get("code") != 0:
+        return False
+    kinds = {str(o.get("type", "")).upper() for o in orders
+             if str(o.get("positionSide", "")).upper() == side}
+    px, how = None, ""
+    if SL_T in kinds and TP_T not in kinds:
+        px, how = pos.get('take'), "tp"
+    elif TP_T in kinds and SL_T not in kinds:
+        px, how = pos.get('stop'), "sl"
+    was_be = pos['be']
+    left = cancel_all_cond(key, sec, mode, sym)
+    pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'be': False,
+                'prot': False, 'prot_fail': 0, 'need_cleanup': left is None,
+                'cooldown_until': time.time() + COOLDOWN_SEC})
+    msgs = state.setdefault('pending_msgs', [])
+    if px and ep > 0:
+        pnl = calc_pnl(side, ep, px, amt)
+        record_trade(state, lbl, pnl)
+        unit = state.get('unit', 'VST')
+        if how == "tp":
+            title = "💰 *ТЕЙК (на бирже)*"
+        elif was_be:
+            title = "🛡 *БЕЗУБЫТОК-ВЫХОД (на бирже)*"
+        else:
+            title = "🛑 *СТОП (на бирже)*"
+        msgs.append(f"{title} {side} `{lbl}`: `{pnl:+.2f} {unit}` (оценка по цене ордера)")
+    else:
+        msgs.append(f"ℹ️ Позиция {lbl} закрылась на бирже вне бота (вручную или ликвидация). "
+                    f"В статистику бота эта сделка не попала, смотри историю BingX.")
+    return True
+
+
+def sync_positions(state, coins, key, sec, mode, sl_pct):
+    state['sync_ok'] = False
+    try:
+        d = bingx_req(key, sec, "GET", "/openApi/swap/v2/user/positions", signed=True, mode=mode)
+        if d.get("code") != 0:
+            return
+        active = {}
+        for i in d.get("data") or []:
+            sym = i.get("symbol")
+            raw = float(i.get("positionAmt", 0) or 0)
+            if sym not in coins or abs(raw) <= 0:
+                continue
+            ps = str(i.get("positionSide", "")).upper()
+            if ps in ("LONG", "SHORT"):
+                side = ps
+            else:
+                side = "LONG" if raw > 0 else "SHORT"
+            active[sym] = (side, float(i.get("avgPrice", 0) or 0))
+
+        for sym in coins:
+            pos = state['positions'][sym]
+            if sym in active:
+                side, ep = active[sym]
+                if not pos['in_position'] or pos['side'] != side:
+                    adopt(state, sym, side, ep, key, sec, mode, sl_pct)
+            elif pos['in_position']:
+                if time.time() - pos.get('opened_ts', 0) < MIN_HOLD_SEC:
+                    continue
+                closed_outside(state, coins, sym, key, sec, mode)
+        state['sync_ok'] = True
+    except Exception as e:
+        print("Sync:", e)
+
+
+# END positions.py
