@@ -64,7 +64,10 @@ def adopt(state, sym, side, ep, key, sec, mode, sl_pct):
 
 
 def closed_outside(state, coins, sym, key, sec, mode):
-    """Позиция исчезла с биржи. Определяет по оставшемуся ордеру, был ли это стоп или тейк.
+    """Позиция исчезла с биржи. Определяет, был ли это стоп или тейк.
+    1) остался только один из ордеров: сработал второй;
+    2) не осталось ни одного: берём ближайший к последней цене уровень (оценка);
+    3) остались оба: закрыто вручную или ликвидация.
     Возвращает False, если биржа не ответила (повторим в следующем цикле)."""
     c = coins[sym]
     lbl, amt = c['label'], c['amount']
@@ -75,11 +78,20 @@ def closed_outside(state, coins, sym, key, sec, mode):
         return False
     kinds = {str(o.get("type", "")).upper() for o in orders
              if str(o.get("positionSide", "")).upper() == side}
-    px, how = None, ""
+    px, how, est = None, "", False
+    stop, take = pos.get('stop'), pos.get('take')
     if SL_T in kinds and TP_T not in kinds:
-        px, how = pos.get('take'), "tp"
+        px, how = take, "tp"
     elif TP_T in kinds and SL_T not in kinds:
-        px, how = pos.get('stop'), "sl"
+        px, how = stop, "sl"
+    elif not kinds:
+        last = pos.get('last_price') or 0
+        if last > 0 and stop and take:
+            est = True
+            if abs(last - take) < abs(last - stop):
+                px, how = take, "tp"
+            else:
+                px, how = stop, "sl"
     was_be = pos['be']
     left = cancel_all_cond(key, sec, mode, sym)
     pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'be': False,
@@ -96,7 +108,8 @@ def closed_outside(state, coins, sym, key, sec, mode):
             title = "🛡 *БЕЗУБЫТОК-ВЫХОД (на бирже)*"
         else:
             title = "🛑 *СТОП (на бирже)*"
-        msgs.append(f"{title} {side} `{lbl}`: `{pnl:+.2f} {unit}` (оценка по цене ордера)")
+        note = "оценка по ближайшему уровню" if est else "оценка по цене ордера"
+        msgs.append(f"{title} {side} `{lbl}`: `{pnl:+.2f} {unit}` ({note})")
     else:
         msgs.append(f"ℹ️ Позиция {lbl} закрылась на бирже вне бота (вручную или ликвидация). "
                     f"В статистику бота эта сделка не попала, смотри историю BingX.")
