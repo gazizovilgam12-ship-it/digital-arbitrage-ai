@@ -1,6 +1,6 @@
 import os, time, threading, hmac, telebot
 from flask import Flask, request, jsonify
-from strategy import bingx_req
+from strategy import bingx_req, run_exchange_test
 from ui import get_keyboard, format_analytics, format_ta, make_stats_json, clean
 from engine import sync_positions, run_engine
 
@@ -48,6 +48,7 @@ state = {
 }
 
 _warned_users = set()
+_test_lock = threading.Lock()
 
 
 def log(msg):
@@ -156,6 +157,44 @@ def cmd_ta(m):
 @bot.message_handler(func=lambda m: admin_only(m) and m.text == "📈 Аналитика и Winrate")
 def cmd_stats(m):
     bot.send_message(m.chat.id, format_analytics(state, UNIT), parse_mode='Markdown')
+
+
+@bot.message_handler(commands=['test_order'], func=admin_only)
+def cmd_test_order(m):
+    """Тест стоп/тейк на бирже. Только DEMO, только при выключенной торговле."""
+    sym = "SOL-USDT"
+    if MODE == "REAL":
+        bot.send_message(m.chat.id, "⛔ Тест разрешён только на DEMO.")
+        return
+    if state['is_running']:
+        bot.send_message(m.chat.id, "⏸ Сначала нажми «Стоп торговли», потом повтори /test_order.")
+        return
+    try:
+        sync_positions(state, COINS, KEY, SEC, MODE, CFG['sl'])
+    except Exception as e:
+        bot.send_message(m.chat.id, f"⚠️ Не удалось проверить позиции: {clean(e)}")
+        return
+    if state['positions'][sym]['in_position']:
+        bot.send_message(m.chat.id, "⛔ По SOL уже есть открытая позиция. Тест отменён.")
+        return
+    if not _test_lock.acquire(blocking=False):
+        bot.send_message(m.chat.id, "⏳ Тест уже выполняется, подожди ответа.")
+        return
+    bot.send_message(m.chat.id, "🧪 Тест запущен (SOL, DEMO). Ответ придёт через 10-20 секунд...")
+
+    def work():
+        try:
+            lines = run_exchange_test(KEY, SEC, sym, COINS[sym]['amount'], MODE)
+            bot.send_message(m.chat.id, "🧪 Результат теста:\n" + "\n".join(lines))
+        except Exception as e:
+            try:
+                bot.send_message(m.chat.id, f"⚠️ Тест упал: {type(e).__name__}: {str(e)[:200]}\nПроверь позицию по SOL вручную!")
+            except Exception:
+                pass
+        finally:
+            _test_lock.release()
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 @bot.message_handler(func=lambda m: True)
