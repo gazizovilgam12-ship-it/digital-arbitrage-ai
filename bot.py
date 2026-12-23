@@ -3,6 +3,7 @@ from flask import Flask, request, jsonify
 from strategy import bingx_req, run_exchange_test
 from ui import get_keyboard, format_analytics, format_ta, make_stats_json, clean
 from engine import sync_positions, run_engine
+import db
 
 VERSION = "Pro v2.3"
 
@@ -96,6 +97,25 @@ def send(txt):
             bot.send_message(state['chat_id'], txt.replace("*", "").replace("`", "").replace("_", " "))
         except Exception as e2:
             print("send plain:", e2)
+
+
+def load_saved_stats():
+    """Подключает базу и подтягивает статистику. Возвращает текст для Telegram."""
+    try:
+        if not os.environ.get("DATABASE_URL"):
+            return "🗄 База не настроена: статистика только в памяти."
+        db.init()
+        s = db.load_stats()
+        if s is None:
+            return "⚠️ База не ответила: статистика пока только в памяти, новые сделки будут дозаписаны при появлении связи."
+        coins_saved = s.pop('coin_stats')
+        state.update(s)
+        for k, v in coins_saved.items():
+            state['coin_stats'][k] = v
+        return f"🗄 База подключена. Загружено сделок: `{s['trades_count']}`"
+    except Exception as e:
+        print("load_saved_stats:", e)
+        return "⚠️ Ошибка подключения базы: статистика только в памяти."
 
 
 def admin_only(m):
@@ -230,5 +250,10 @@ def api_stats():
 
 
 threading.Thread(target=lambda: app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000))), daemon=True).start()
+_db_note = load_saved_stats()
 threading.Thread(target=run_engine, args=(state, COINS, KEY, SEC, MODE, UNIT, CFG, order, send, get_bal, log), daemon=True).start()
+send(_db_note)
 bot.infinity_polling(skip_pending=True)
+
+
+# END bot.py
