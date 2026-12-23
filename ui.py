@@ -35,7 +35,7 @@ def format_analytics(state, unit):
         f"• Winrate: `{wr:.1f}%` *(безубыток ≈ 38% с комиссиями)*\n"
         f"• Общий итог: `{state['total_profit']:+.2f} {unit}`\n\n"
         f"*Вклад по монетам:*\n{coin_lines}\n\n"
-        f"_Статистика пока хранится в памяти и обнуляется при перезапуске. "
+        f"_Если база подключена, статистика сохраняется при перезапуске. "
         f"Прибыль оценочная, настоящие цифры смотри в истории BingX._"
     )
 
@@ -101,3 +101,6 @@ def make_stats_json(state, get_bal_fn):
     })
     r.headers.add("Access-Control-Allow-Origin", "*")
     return r
+
+
+# END ui.py
