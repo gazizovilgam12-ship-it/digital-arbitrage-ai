@@ -2,6 +2,7 @@ import time
 import datetime
 from strategy import bingx_req, get_open_orders
 from protect import exchange_stop, cancel_all_cond, SL_T, TP_T
+import db
 
 FEE_RATE = 0.0005            # оценка комиссии за одну сторону (0.05%)
 COOLDOWN_SEC = 45 * 60       # пауза по монете после закрытия сделки
@@ -48,6 +49,10 @@ def record_trade(state, lbl, pnl):
         state['wins'] += 1
     else:
         state['losses'] += 1
+    try:
+        db.save_trade(lbl, pnl)
+    except Exception as e:
+        print("record_trade db:", e)
 
 
 def adopt(state, sym, side, ep, key, sec, mode, sl_pct):
