@@ -39,18 +39,27 @@ def levels(side, ep, sl_pct, tp_pct):
     return ep * (1 + sl_pct), ep * (1 - tp_pct)
 
 
-def record_trade(state, lbl, pnl):
+def record_trade(state, lbl, pnl, kind=""):
+    """kind: 'tp' (тейк), 'be' (безубыток), 'sl' (стоп). Победа только tp."""
     state['trades_count'] += 1
     state['daily_trades'] += 1
     state['total_profit'] += pnl
     state['daily_profit'] += pnl
     state['coin_stats'][lbl] = state['coin_stats'].get(lbl, 0.0) + pnl
-    if pnl > 0:
+    if kind == 'tp':
         state['wins'] += 1
+    elif kind == 'be':
+        state['be_count'] = state.get('be_count', 0) + 1
     else:
         state['losses'] += 1
+    if pnl < 0:
+        state['loss_streak'] = state.get('loss_streak', 0) + 1
+    else:
+        state['loss_streak'] = 0
+    state['last_trade_ts'] = time.time()
+    state['peak_profit'] = max(state.get('peak_profit', 0.0), state['total_profit'])
     try:
-        db.save_trade(lbl, pnl)
+        db.save_trade(lbl, pnl, kind)
     except Exception as e:
         print("record_trade db:", e)
 
@@ -105,7 +114,8 @@ def closed_outside(state, coins, sym, key, sec, mode):
     msgs = state.setdefault('pending_msgs', [])
     if px and ep > 0:
         pnl = calc_pnl(side, ep, px, amt)
-        record_trade(state, lbl, pnl)
+        kind = "tp" if how == "tp" else ("be" if was_be else "sl")
+        record_trade(state, lbl, pnl, kind)
         unit = state.get('unit', 'VST')
         if how == "tp":
             title = "💰 *ТЕЙК (на бирже)*"
