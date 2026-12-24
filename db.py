@@ -16,6 +16,7 @@ CREATE_SQL = ("CREATE TABLE IF NOT EXISTS trades ("
               "ts TIMESTAMPTZ NOT NULL, "
               "label TEXT NOT NULL, "
               "pnl DOUBLE PRECISION NOT NULL)")
+ALTER_SQL = "ALTER TABLE trades ADD COLUMN IF NOT EXISTS kind TEXT"
 
 _q = queue.Queue(maxsize=1000)
 _enabled = False
@@ -48,6 +49,7 @@ def _ensure_table():
     try:
         with conn, conn.cursor() as cur:
             cur.execute(CREATE_SQL)
+            cur.execute(ALTER_SQL)
     finally:
         conn.close()
     _table_ok = True
@@ -56,12 +58,12 @@ def _ensure_table():
 def _write(item):
     if not _table_ok:
         _ensure_table()
-    ts, label, pnl = item
+    ts, label, pnl, kind = item
     conn = _connect()
     try:
         with conn, conn.cursor() as cur:
-            cur.execute("INSERT INTO trades (ts, label, pnl) VALUES (to_timestamp(%s), %s, %s)",
-                        (ts, label, pnl))
+            cur.execute("INSERT INTO trades (ts, label, pnl, kind) VALUES (to_timestamp(%s), %s, %s, %s)",
+                        (ts, label, pnl, kind))
     finally:
         conn.close()
 
@@ -102,12 +104,12 @@ def init():
     return False
 
 
-def save_trade(label, pnl):
+def save_trade(label, pnl, kind=""):
     """Ставит сделку в очередь на запись. Не падает и не ждёт базу."""
     if not _enabled:
         return
     try:
-        _q.put_nowait((time.time(), str(label), float(pnl)))
+        _q.put_nowait((time.time(), str(label), float(pnl), str(kind)))
     except Exception as e:
         print("DB queue:", e)
 
@@ -122,7 +124,7 @@ def _day_start():
 
 
 def load_stats():
-    """Статистика из базы для старта бота. None, если базы нет или она не ответила."""
+    """Статистика и данные для лимитов риска. None, если базы нет или она не ответила."""
     if not _enabled:
         return None
     try:
@@ -130,19 +132,36 @@ def load_stats():
         try:
             with conn, conn.cursor() as cur:
                 cur.execute("SELECT label, COUNT(*), COALESCE(SUM(pnl), 0), "
-                            "COUNT(*) FILTER (WHERE pnl > 0) FROM trades GROUP BY label")
+                            "COUNT(*) FILTER (WHERE kind = 'tp'), "
+                            "COUNT(*) FILTER (WHERE kind = 'be') FROM trades GROUP BY label")
                 rows = cur.fetchall()
                 cur.execute("SELECT COUNT(*), COALESCE(SUM(pnl), 0) FROM trades "
                             "WHERE ts >= to_timestamp(%s)", (_day_start(),))
                 d = cur.fetchone()
+                cur.execute("SELECT pnl, EXTRACT(EPOCH FROM ts) FROM trades "
+                            "ORDER BY ts DESC, id DESC LIMIT 20")
+                last = cur.fetchall()
+                cur.execute("SELECT COALESCE(MAX(c), 0) FROM "
+                            "(SELECT SUM(pnl) OVER (ORDER BY ts, id) AS c FROM trades) t")
+                peak = cur.fetchone()[0]
         finally:
             conn.close()
         total = sum(r[1] for r in rows)
         wins = sum(r[3] for r in rows)
-        return {'trades_count': int(total), 'wins': int(wins), 'losses': int(total - wins),
+        be = sum(r[4] for r in rows)
+        streak = 0
+        for p, _ in last:
+            if p < 0:
+                streak += 1
+            else:
+                break
+        return {'trades_count': int(total), 'wins': int(wins), 'be_count': int(be),
+                'losses': int(total - wins - be),
                 'total_profit': float(sum(r[2] for r in rows)),
                 'coin_stats': {r[0]: float(r[2]) for r in rows},
-                'daily_trades': int(d[0]), 'daily_profit': float(d[1])}
+                'daily_trades': int(d[0]), 'daily_profit': float(d[1]),
+                'loss_streak': streak, 'last_trade_ts': float(last[0][1]) if last else 0.0,
+                'peak_profit': max(0.0, float(peak))}
     except Exception as e:
         print("DB load:", type(e).__name__, str(e)[:150])
         return None
