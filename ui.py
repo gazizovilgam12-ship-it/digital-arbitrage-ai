@@ -24,6 +24,7 @@ def get_keyboard():
 def format_analytics(state, unit):
     total = state['trades_count']
     wins = state['wins']
+    be = state.get('be_count', 0)
     losses = state['losses']
     wr = (wins / total * 100) if total > 0 else 0.0
     coin_lines = "\n".join(
@@ -31,8 +32,11 @@ def format_analytics(state, unit):
     )
     return (
         f"📈 *Аналитика эффективности ({VERSION}):*\n"
-        f"• Всего сделок: `{total}` (✅ `{wins}` / ❌ `{losses}`)\n"
-        f"• Winrate: `{wr:.1f}%` *(безубыток ≈ 38% с комиссиями)*\n"
+        f"• Всего сделок: `{total}`\n"
+        f"• 💰 Тейки: `{wins}`\n"
+        f"• 🛡 Безубытки: `{be}`\n"
+        f"• 🛑 Стопы: `{losses}`\n"
+        f"• Winrate (только тейки): `{wr:.1f}%` *(ориентир безубыточности ≈ 38%, приблизительно)*\n"
         f"• Общий итог: `{state['total_profit']:+.2f} {unit}`\n\n"
         f"*Вклад по монетам:*\n{coin_lines}\n\n"
         f"_Если база подключена, статистика сохраняется при перезапуске. "
@@ -94,6 +98,7 @@ def make_stats_json(state, get_bal_fn):
         "balance_vst": _cached_balance(get_bal_fn),
         "trades_count": state['trades_count'],
         "wins": state['wins'],
+        "be_count": state.get('be_count', 0),
         "losses": state['losses'],
         "total_profit_vst": round(state['total_profit'], 2),
         "positions": positions,
