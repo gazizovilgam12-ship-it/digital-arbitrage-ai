@@ -3,6 +3,7 @@ from strategy import calc_indicators
 from protect import sync_protection, cancel_all_cond
 from positions import (clean, alert, msk_now, calc_pnl, levels, record_trade,
                        sync_positions, FEE_RATE, COOLDOWN_SEC)
+from risk import check_entry
 
 FAIL_ALERT_AFTER = 5      # сбоев подряд по монете до уведомления
 PROT_FAIL_CLOSE = 3       # циклов без защиты на бирже до аварийного закрытия
@@ -63,7 +64,8 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
                     'prot': False, 'prot_fail': 0,
                     'cooldown_until': time.time() + COOLDOWN_SEC})
         pos['need_cleanup'] = cancel_all_cond(key, sec, mode, sym) is None
-        record_trade(state, lbl, pnl)
+        kind = "tp" if reason == "tp" else ("be" if was_be else "sl")
+        record_trade(state, lbl, pnl, kind)
         log_fn(f"CLOSE {side} {lbl}: {pnl:+.2f} {unit}")
         if reason == "tp":
             title = "💰 *ТЕЙК*"
@@ -100,6 +102,18 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
         if hit_tp or hit_sl:
             do_close(sym, lbl, amt, pos, price, "tp" if hit_tp else "sl")
 
+    def risk_ok(lbl):
+        """Проверка лимитов риска перед новым входом. True, если можно входить."""
+        try:
+            equity = bal_fn()
+        except Exception as e:
+            print("risk bal:", e)
+            equity = None
+        ok, why = check_entry(state, equity)
+        if not ok:
+            alert(send_fn, "risk_block", f"Вход {lbl} пропущен: {clean(why)}", every=1800)
+        return ok
+
     def try_enter(sym, lbl, amt, pos, price, rsi, atr, trend):
         """Поиск входа. Вызывается только если торговля включена."""
         if time.time() < pos.get('cooldown_until', 0):
@@ -111,6 +125,9 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
         elif trend == "DOWN" and rsi >= 58.0:
             side, order_side = "SHORT", "SELL"
         else:
+            return
+
+        if not risk_ok(lbl):
             return
 
         r = order_fn(sym, order_side, side, amt)
