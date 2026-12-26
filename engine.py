@@ -202,3 +202,21 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
 
             while state['pending_msgs']:
                 send_fn(state['pending_msgs'].pop(0))
+
+            for sym, c in coins.items():
+                try:
+                    process(sym, c)
+                    fails[sym] = 0
+                except Exception as e:
+                    fails[sym] += 1
+                    print(sym, e)
+                    if fails[sym] >= FAIL_ALERT_AFTER:
+                        alert(send_fn, f"fail_{sym}",
+                              f"{c['label']}: {fails[sym]} сбоев подряд. Последняя ошибка: {clean(e)}")
+        except Exception as e:
+            print("Engine loop:", e)
+            alert(send_fn, "loop", f"Ошибка в торговом цикле: {clean(e)}")
+        time.sleep(60)
+
+
+# END engine.py
