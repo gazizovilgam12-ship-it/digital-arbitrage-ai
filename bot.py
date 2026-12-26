@@ -1,11 +1,13 @@
 import os, time, threading, hmac, telebot
 from flask import Flask, request, jsonify
-from strategy import bingx_req, run_exchange_test
+from strategy import bingx_req, run_exchange_test, calc_indicators
 from ui import get_keyboard, format_analytics, format_ta, make_stats_json, clean
 from engine import sync_positions, run_engine
+from positions import levels
 import db
 
 VERSION = "Pro v2.3"
+TEST_PCT = 0.002           # стоп и тейк тестовой сделки: 0.2% (только DEMO)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 KEY = (os.environ.get("BINGX_API_KEY") or "").strip()
@@ -215,6 +217,58 @@ def cmd_test_order(m):
             _test_lock.release()
 
     threading.Thread(target=work, daemon=True).start()
+
+
+@bot.message_handler(commands=['test_trade'], func=admin_only)
+def cmd_test_trade(m):
+    """Тестовая сделка BTC LONG с близкими стопом и тейком. Только DEMO.
+    Дальше её ведёт обычный торговый цикл."""
+    sym = "BTC-USDT"
+    if MODE != "DEMO":
+        bot.send_message(m.chat.id, "⛔ Тест разрешён только на DEMO.")
+        return
+    if state['is_running']:
+        bot.send_message(m.chat.id, "⏸ Сначала нажми «Стоп торговли», потом повтори /test_trade.")
+        return
+    if not _test_lock.acquire(blocking=False):
+        bot.send_message(m.chat.id, "⏳ Тест уже выполняется, подожди ответа.")
+        return
+    try:
+        sync_positions(state, COINS, KEY, SEC, MODE, CFG['sl'])
+        if not state.get('sync_ok'):
+            bot.send_message(m.chat.id, "⚠️ Биржа не ответила. Тест отменён.")
+            return
+        if any(p['in_position'] for p in state['positions'].values()):
+            bot.send_message(m.chat.id, "⛔ Уже есть открытая позиция. Тест отменён.")
+            return
+        price = calc_indicators(sym, mode=MODE)[0]
+        qty = COINS[sym]['amount']
+        stop, take = levels("LONG", price, TEST_PCT, TEST_PCT)
+        pos = state['positions'][sym]
+        # Позиция записывается до ордера, чтобы цикл не подменил уровни на обычные
+        pos.update({'in_position': True, 'side': "LONG", 'entry_price': price,
+                    'stop': stop, 'take': take, 'be': False,
+                    'opened_ts': time.time(), 'prot': False, 'prot_fail': 0,
+                    'amt': qty})
+        r = order(sym, "BUY", "LONG", qty)
+        if r.get("code") != 0:
+            pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'amt': 0.0})
+            bot.send_message(m.chat.id,
+                             f"⚠️ Ордер не прошёл: {clean(r.get('msg', r))}\n"
+                             f"Проверь «Баланс и позиции».")
+            return
+        log(f"TEST LONG BTC по ${price:,.2f}")
+        bot.send_message(m.chat.id,
+                         f"🧪 ТЕСТОВЫЙ ВХОД LONG BTC (DEMO)\n"
+                         f"Вход: ${price:,.2f} | объём {qty}\n"
+                         f"Тейк: ${take:,.2f} | Стоп: ${stop:,.2f}\n"
+                         f"Стоп и тейк на бирже появятся в течение минуты.")
+    except Exception as e:
+        bot.send_message(m.chat.id,
+                         f"⚠️ Тест упал: {type(e).__name__}. Проверь позицию по BTC вручную!")
+        print("test_trade:", e)
+    finally:
+        _test_lock.release()
 
 
 @bot.message_handler(func=lambda m: True)
