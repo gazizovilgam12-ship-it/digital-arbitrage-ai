@@ -7,6 +7,7 @@ import db
 FEE_RATE = 0.0005            # оценка комиссии за одну сторону (0.05%)
 COOLDOWN_SEC = 45 * 60       # пауза по монете после закрытия сделки
 MIN_HOLD_SEC = 120           # не считать позицию закрытой в первые 2 минуты
+FEE_TYPES = ("TRADING_FEE", "COMMISSION")
 _alerts = {}
 
 
@@ -30,6 +31,41 @@ def msk_now():
 def calc_pnl(side, ep, px, amt):
     gross = (px - ep) * amt if side == "LONG" else (ep - px) * amt
     return gross - (ep + px) * amt * FEE_RATE
+
+
+def exchange_pnl(key, sec, mode, sym, opened_ts):
+    """PnL сделки по истории BingX: результат + комиссии + фандинг.
+    None, если данных нет или они неполные."""
+    if not opened_ts:
+        return None
+    start = int((opened_ts - 60) * 1000)
+    for attempt in range(2):
+        try:
+            r = bingx_req(key, sec, "GET", "/openApi/swap/v2/user/income",
+                          {"symbol": sym, "startTime": start, "limit": 100},
+                          signed=True, mode=mode)
+            total, closes, fees = 0.0, 0, 0
+            if r.get("code") == 0:
+                for i in r.get("data") or []:
+                    if i.get("symbol") != sym or int(i.get("time", 0)) < start:
+                        continue
+                    t = str(i.get("incomeType", "")).upper()
+                    if t == "REALIZED_PNL":
+                        closes += 1
+                    elif t in FEE_TYPES:
+                        fees += 1
+                    elif t != "FUNDING_FEE":
+                        continue
+                    total += float(i.get("income", 0) or 0)
+            else:
+                print("income:", r.get("code"), str(r.get("msg"))[:100])
+            if closes >= 1 and fees >= 2:
+                return total
+        except Exception as e:
+            print("income:", type(e).__name__)
+        if attempt == 0:
+            time.sleep(3)
+    return None
 
 
 def levels(side, ep, sl_pct, tp_pct):
@@ -84,6 +120,7 @@ def closed_outside(state, coins, sym, key, sec, mode):
     1) остался только один из ордеров: сработал второй;
     2) не осталось ни одного: берём ближайший к последней цене уровень (оценка);
     3) остались оба: закрыто вручную или ликвидация.
+    PnL берётся из истории BingX, а если её нет, оценивается.
     Возвращает False, если биржа не ответила (повторим в следующем цикле)."""
     c = coins[sym]
     lbl = c['label']
@@ -110,25 +147,39 @@ def closed_outside(state, coins, sym, key, sec, mode):
             else:
                 px, how = stop, "sl"
     was_be = pos['be']
+    real = exchange_pnl(key, sec, mode, sym, pos.get('opened_ts', 0))
     left = cancel_all_cond(key, sec, mode, sym)
     pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'be': False,
                 'prot': False, 'prot_fail': 0, 'need_cleanup': left is None,
                 'amt': 0.0,
                 'cooldown_until': time.time() + COOLDOWN_SEC})
     msgs = state.setdefault('pending_msgs', [])
+    unit = state.get('unit', 'VST')
     if px and ep > 0:
-        pnl = calc_pnl(side, ep, px, amt)
+        guess = calc_pnl(side, ep, px, amt)
+        pnl = guess if real is None else real
+        # Если уровень только угадан, уточняем исход по реальному результату
+        if est and real is not None and take:
+            how = "tp" if real > calc_pnl(side, ep, take, amt) / 2 else "sl"
         kind = "tp" if how == "tp" else ("be" if was_be else "sl")
         record_trade(state, lbl, pnl, kind)
-        unit = state.get('unit', 'VST')
         if how == "tp":
             title = "💰 *ТЕЙК (на бирже)*"
         elif was_be:
             title = "🛡 *БЕЗУБЫТОК-ВЫХОД (на бирже)*"
         else:
             title = "🛑 *СТОП (на бирже)*"
-        note = "оценка по ближайшему уровню" if est else "оценка по цене ордера"
+        if real is not None:
+            note = f"по данным BingX; оценка была {guess:+.2f}"
+        elif est:
+            note = "оценка по ближайшему уровню"
+        else:
+            note = "оценка по цене ордера"
         msgs.append(f"{title} {side} `{lbl}`: `{pnl:+.2f} {unit}` ({note})")
+    elif real is not None:
+        record_trade(state, lbl, real, "sl" if real < 0 else "be")
+        msgs.append(f"ℹ️ Позиция {lbl} закрыта вне бота: `{real:+.2f} {unit}` "
+                    f"(по данным BingX, учтено в статистике).")
     else:
         msgs.append(f"ℹ️ Позиция {lbl} закрылась на бирже вне бота (вручную или ликвидация). "
                     f"В статистику бота эта сделка не попала, смотри историю BingX.")
