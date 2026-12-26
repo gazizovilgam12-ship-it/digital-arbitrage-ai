@@ -2,7 +2,7 @@ import time
 from strategy import calc_indicators
 from protect import sync_protection, cancel_all_cond
 from positions import (clean, alert, msk_now, calc_pnl, levels, record_trade,
-                       sync_positions, FEE_RATE, COOLDOWN_SEC)
+                       sync_positions, exchange_pnl, FEE_RATE, COOLDOWN_SEC)
 from risk import check_entry
 from sizing import calc_qty
 
@@ -59,12 +59,15 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
                   f"Позиция остаётся открытой, повтор через минуту. Проверь BingX!",
                   every=600)
             return False
-        pnl = calc_pnl(side, ep, price, amt)
+        guess = calc_pnl(side, ep, price, amt)
         was_be = pos['be']
+        opened_ts = pos.get('opened_ts', 0)
         pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'be': False,
                     'prot': False, 'prot_fail': 0, 'amt': 0.0,
                     'cooldown_until': time.time() + COOLDOWN_SEC})
         pos['need_cleanup'] = cancel_all_cond(key, sec, mode, sym) is None
+        real = exchange_pnl(key, sec, mode, sym, opened_ts)
+        pnl = guess if real is None else real
         kind = "tp" if reason == "tp" else ("be" if was_be else "sl")
         record_trade(state, lbl, pnl, kind)
         log_fn(f"CLOSE {side} {lbl}: {pnl:+.2f} {unit}")
@@ -76,7 +79,11 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
             title = "🛡 *БЕЗУБЫТОК-ВЫХОД*"
         else:
             title = "🛑 *СТОП*"
-        send_fn(f"{title} {side} `{lbl}`: `{pnl:+.2f} {unit}` (с оценкой комиссии)")
+        if real is not None:
+            src = f"по данным BingX; оценка была {guess:+.2f}"
+        else:
+            src = "с оценкой комиссии"
+        send_fn(f"{title} {side} `{lbl}`: `{pnl:+.2f} {unit}` ({src})")
         return True
 
     def manage(sym, lbl, amt, pos, price):
