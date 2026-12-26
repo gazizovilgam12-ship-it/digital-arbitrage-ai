@@ -64,8 +64,9 @@ def record_trade(state, lbl, pnl, kind=""):
         print("record_trade db:", e)
 
 
-def adopt(state, sym, side, ep, key, sec, mode, sl_pct):
-    """Подхватывает позицию, найденную на бирже. Если там уже стоит стоп, берёт его."""
+def adopt(state, sym, side, ep, key, sec, mode, sl_pct, amt=0.0):
+    """Подхватывает позицию, найденную на бирже. Если там уже стоит стоп, берёт его.
+    amt: объём позиции с биржи (положительный)."""
     stop, take = levels(side, ep, sl_pct, state.get('tp_pct', 0.016))
     be = False
     xs = exchange_stop(key, sec, mode, sym, side)
@@ -74,7 +75,8 @@ def adopt(state, sym, side, ep, key, sec, mode, sl_pct):
         be = (xs >= ep) if side == "LONG" else (xs <= ep)
     state['positions'][sym].update({
         'in_position': True, 'side': side, 'entry_price': ep, 'stop': stop,
-        'take': take, 'be': be, 'opened_ts': 0, 'prot': False, 'prot_fail': 0})
+        'take': take, 'be': be, 'opened_ts': 0, 'prot': False, 'prot_fail': 0,
+        'amt': amt})
 
 
 def closed_outside(state, coins, sym, key, sec, mode):
@@ -84,8 +86,9 @@ def closed_outside(state, coins, sym, key, sec, mode):
     3) остались оба: закрыто вручную или ликвидация.
     Возвращает False, если биржа не ответила (повторим в следующем цикле)."""
     c = coins[sym]
-    lbl, amt = c['label'], c['amount']
+    lbl = c['label']
     pos = state['positions'][sym]
+    amt = pos.get('amt') or c['amount']
     side, ep = pos['side'], pos['entry_price']
     orders, raw = get_open_orders(key, sec, sym, mode)
     if raw.get("code") != 0:
@@ -110,6 +113,7 @@ def closed_outside(state, coins, sym, key, sec, mode):
     left = cancel_all_cond(key, sec, mode, sym)
     pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'be': False,
                 'prot': False, 'prot_fail': 0, 'need_cleanup': left is None,
+                'amt': 0.0,
                 'cooldown_until': time.time() + COOLDOWN_SEC})
     msgs = state.setdefault('pending_msgs', [])
     if px and ep > 0:
@@ -148,14 +152,16 @@ def sync_positions(state, coins, key, sec, mode, sl_pct):
                 side = ps
             else:
                 side = "LONG" if raw > 0 else "SHORT"
-            active[sym] = (side, float(i.get("avgPrice", 0) or 0))
+            active[sym] = (side, float(i.get("avgPrice", 0) or 0), abs(raw))
 
         for sym in coins:
             pos = state['positions'][sym]
             if sym in active:
-                side, ep = active[sym]
+                side, ep, amt = active[sym]
                 if not pos['in_position'] or pos['side'] != side:
-                    adopt(state, sym, side, ep, key, sec, mode, sl_pct)
+                    adopt(state, sym, side, ep, key, sec, mode, sl_pct, amt)
+                else:
+                    pos['amt'] = amt
             elif pos['in_position']:
                 if time.time() - pos.get('opened_ts', 0) < MIN_HOLD_SEC:
                     continue
