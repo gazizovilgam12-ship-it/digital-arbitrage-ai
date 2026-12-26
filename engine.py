@@ -4,6 +4,7 @@ from protect import sync_protection, cancel_all_cond
 from positions import (clean, alert, msk_now, calc_pnl, levels, record_trade,
                        sync_positions, FEE_RATE, COOLDOWN_SEC)
 from risk import check_entry
+from sizing import calc_qty
 
 FAIL_ALERT_AFTER = 5      # сбоев подряд по монете до уведомления
 PROT_FAIL_CLOSE = 3       # циклов без защиты на бирже до аварийного закрытия
@@ -61,7 +62,7 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
         pnl = calc_pnl(side, ep, price, amt)
         was_be = pos['be']
         pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'be': False,
-                    'prot': False, 'prot_fail': 0,
+                    'prot': False, 'prot_fail': 0, 'amt': 0.0,
                     'cooldown_until': time.time() + COOLDOWN_SEC})
         pos['need_cleanup'] = cancel_all_cond(key, sec, mode, sym) is None
         kind = "tp" if reason == "tp" else ("be" if was_be else "sl")
@@ -103,7 +104,8 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
             do_close(sym, lbl, amt, pos, price, "tp" if hit_tp else "sl")
 
     def risk_ok(lbl):
-        """Проверка лимитов риска перед новым входом. True, если можно входить."""
+        """Проверка лимитов риска перед новым входом.
+        Возвращает эквити, если входить можно, иначе None."""
         try:
             equity = bal_fn()
         except Exception as e:
@@ -112,10 +114,12 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
         ok, why = check_entry(state, equity)
         if not ok:
             alert(send_fn, "risk_block", f"Вход {lbl} пропущен: {clean(why)}", every=1800)
-        return ok
+            return None
+        return equity
 
-    def try_enter(sym, lbl, amt, pos, price, rsi, atr, trend):
-        """Поиск входа. Вызывается только если торговля включена."""
+    def try_enter(sym, lbl, fallback, pos, price, rsi, atr, trend):
+        """Поиск входа. Вызывается только если торговля включена.
+        fallback: старый фиксированный объём, если данных биржи нет."""
         if time.time() < pos.get('cooldown_until', 0):
             return
         if atr < min_atr:
@@ -127,26 +131,35 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
         else:
             return
 
-        if not risk_ok(lbl):
+        equity = risk_ok(lbl)
+        if not equity:
             return
 
-        r = order_fn(sym, order_side, side, amt)
+        qty, why = calc_qty(sym, equity, price, sl, fallback, mode)
+        if qty <= 0:
+            alert(send_fn, f"qty_{sym}", f"Вход {lbl} пропущен: {clean(why)}")
+            return
+
+        r = order_fn(sym, order_side, side, qty)
         if r.get("code") != 0:
             alert(send_fn, f"open_{sym}",
-                  f"Ордер на вход {lbl} {side} отклонён: {clean(r.get('msg', r))}")
+                  f"Ордер на вход {lbl} {side} (объём {qty}) отклонён: "
+                  f"{clean(r.get('msg', r))}")
             return
         stop, take = levels(side, price, sl, tp)
         pos.update({'in_position': True, 'side': side, 'entry_price': price,
                     'stop': stop, 'take': take, 'be': False,
-                    'opened_ts': time.time(), 'prot': False, 'prot_fail': 0})
-        log_fn(f"{side} {lbl} по ${price:,.2f}")
+                    'opened_ts': time.time(), 'prot': False, 'prot_fail': 0,
+                    'amt': qty})
+        log_fn(f"{side} {lbl} по ${price:,.2f}, объём {qty}")
         icon = "🟢" if side == "LONG" else "🔴"
         send_fn(f"{icon} *PRO-ВХОД {side} `{lbl}`*\n"
                 f"Вход: `${price:,.2f}` | RSI: `{rsi:.1f}`\n"
-                f"Тейк: `${take:,.2f}` | Стоп: `${stop:,.2f}`")
+                f"Тейк: `${take:,.2f}` | Стоп: `${stop:,.2f}`\n"
+                f"Объём: `{qty}` (~{qty * price:,.0f} {unit}, {why})")
         time.sleep(1.5)
         for _ in range(2):
-            if protect(sym, lbl, amt, pos) is True:
+            if protect(sym, lbl, qty, pos) is True:
                 break
             time.sleep(1)
         pos['prot_fail'] = 0
@@ -155,8 +168,9 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
         price, ema, rsi, atr, trend = calc_indicators(sym, mode=mode)
         pos = state['positions'][sym]
         pos['last_price'], pos['rsi'], pos['atr'] = price, round(rsi, 1), round(atr, 2)
-        amt, lbl = c["amount"], c["label"]
+        lbl = c["label"]
         if pos['in_position']:
+            amt = pos.get('amt') or c["amount"]
             manage(sym, lbl, amt, pos, price)
             if pos['in_position']:
                 protect(sym, lbl, amt, pos)
@@ -167,7 +181,7 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
                 if cancel_all_cond(key, sec, mode, sym) is not None:
                     pos['need_cleanup'] = False
             if state['is_running'] and not pos.get('need_cleanup'):
-                try_enter(sym, lbl, amt, pos, price, rsi, atr, trend)
+                try_enter(sym, lbl, c["amount"], pos, price, rsi, atr, trend)
 
     while True:
         try:
@@ -188,21 +202,3 @@ def run_engine(state, coins, key, sec, mode, unit, cfg, order_fn, send_fn, bal_f
 
             while state['pending_msgs']:
                 send_fn(state['pending_msgs'].pop(0))
-
-            for sym, c in coins.items():
-                try:
-                    process(sym, c)
-                    fails[sym] = 0
-                except Exception as e:
-                    fails[sym] += 1
-                    print(sym, e)
-                    if fails[sym] >= FAIL_ALERT_AFTER:
-                        alert(send_fn, f"fail_{sym}",
-                              f"{c['label']}: {fails[sym]} сбоев подряд. Последняя ошибка: {clean(e)}")
-        except Exception as e:
-            print("Engine loop:", e)
-            alert(send_fn, "loop", f"Ошибка в торговом цикле: {clean(e)}")
-        time.sleep(60)
-
-
-# END engine.py
