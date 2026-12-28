@@ -271,6 +271,29 @@ def cmd_test_trade(m):
         _test_lock.release()
 
 
+@bot.message_handler(commands=['income'], func=admin_only)
+def cmd_income(m):
+    """Показывает записи истории доходов BingX по BTC за 7 дней. Только чтение."""
+    sym = "BTC-USDT"
+    start = int((time.time() - 7 * 86400) * 1000)
+    try:
+        r = bingx_req(KEY, SEC, "GET", "/openApi/swap/v2/user/income",
+                      {"symbol": sym, "startTime": start, "limit": 100},
+                      signed=True, mode=MODE)
+        data = r.get("data") or []
+        if not isinstance(data, list):
+            bot.send_message(m.chat.id, str(r)[:1500])
+            return
+        lines = [f"income {sym}: code={r.get('code')} msg={str(r.get('msg'))[:100]}",
+                 f"записей: {len(data)}"]
+        for i in data[:30]:
+            t = time.strftime('%d.%m %H:%M:%S', time.gmtime(int(i.get('time', 0)) / 1000 + 3 * 3600))
+            lines.append(f"{t} | {i.get('symbol')} | {i.get('incomeType')} | {i.get('income')}")
+        bot.send_message(m.chat.id, "\n".join(lines))
+    except Exception as e:
+        bot.send_message(m.chat.id, f"⚠️ income: {type(e).__name__}: {str(e)[:200] if not KEY else ''}")
+
+
 @bot.message_handler(func=lambda m: True)
 def cmd_other(m):
     if admin_only(m):
