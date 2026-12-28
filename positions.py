@@ -39,7 +39,8 @@ def exchange_pnl(key, sec, mode, sym, opened_ts):
     if not opened_ts:
         return None
     start = int((opened_ts - 60) * 1000)
-    for attempt in range(2):
+    waits = (5, 10, 20)      # BingX может записать сделку в историю не сразу
+    for attempt in range(len(waits) + 1):
         try:
             r = bingx_req(key, sec, "GET", "/openApi/swap/v2/user/income",
                           {"symbol": sym, "startTime": start, "limit": 100},
@@ -58,13 +59,14 @@ def exchange_pnl(key, sec, mode, sym, opened_ts):
                         continue
                     total += float(i.get("income", 0) or 0)
             else:
-                print("income:", r.get("code"), str(r.get("msg"))[:100])
+                print("income:", r.get("code"), str(r.get("msg"))[:100], flush=True)
             if closes >= 1 and fees >= 2:
                 return total
+            print(f"income {sym}: closes={closes} fees={fees} try={attempt + 1}", flush=True)
         except Exception as e:
-            print("income:", type(e).__name__)
-        if attempt == 0:
-            time.sleep(3)
+            print("income:", type(e).__name__, flush=True)
+        if attempt < len(waits):
+            time.sleep(waits[attempt])
     return None
 
 
