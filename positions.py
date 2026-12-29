@@ -93,11 +93,23 @@ def levels(side, ep, sl_pct, tp_pct):
     return ep * (1 + sl_pct), ep * (1 - tp_pct)
 
 
+def _count(state, kind, step):
+    """Меняет счётчик тейков, безубытков или стопов."""
+    if kind == 'tp':
+        name = 'wins'
+    elif kind == 'be':
+        name = 'be_count'
+    else:
+        name = 'losses'
+    state[name] = state.get(name, 0) + step
+
+
 def record_trade(state, lbl, pnl, kind="",
-                 sym=None, opened_ts=0):
+                 sym=None, opened_ts=0, extra=None):
     """kind: 'tp', 'be', 'sl'. Победа только tp.
     sym и opened_ts передают, если pnl это оценка:
-    тогда сделка будет уточнена по BingX."""
+    тогда сделка будет уточнена по BingX.
+    extra: как потом перепроверить тип сделки."""
     now = time.time()
     streak_before = state.get('loss_streak', 0)
     state['trades_count'] += 1
@@ -106,12 +118,7 @@ def record_trade(state, lbl, pnl, kind="",
     state['daily_profit'] += pnl
     coins = state['coin_stats']
     coins[lbl] = coins.get(lbl, 0.0) + pnl
-    if kind == 'tp':
-        state['wins'] += 1
-    elif kind == 'be':
-        state['be_count'] = state.get('be_count', 0) + 1
-    else:
-        state['losses'] += 1
+    _count(state, kind, 1)
     state['loss_streak'] = (
         streak_before + 1 if pnl < 0 else 0)
     state['last_trade_ts'] = now
@@ -123,8 +130,9 @@ def record_trade(state, lbl, pnl, kind="",
         uid = f"{sym}-{int(now * 1000)}"
         item = {'sym': sym, 'label': lbl,
                 'opened': opened_ts, 'closed': now,
-                'guess': pnl,
+                'guess': pnl, 'kind': kind,
                 'streak_before': streak_before}
+        item.update(extra or {})
         state.setdefault('pending_trades', {})[uid] = item
     try:
         db.save_trade(lbl, pnl, kind, uid, item)
@@ -132,8 +140,22 @@ def record_trade(state, lbl, pnl, kind="",
         print("record_trade db:", e)
 
 
+def _final_kind(item, real):
+    """Тип сделки по точному PnL.
+    Меняется, только если раньше он был угадан."""
+    if item.get('manual'):
+        return "sl" if real < 0 else "be"
+    line = item.get('tp_line')
+    if line is None:
+        return item.get('kind')
+    if real > line:
+        return "tp"
+    return "be" if item.get('was_be') else "sl"
+
+
 def _apply_real(state, item, real):
-    """Заменяет оценку на точный PnL в статистике."""
+    """Заменяет оценку на точный PnL в статистике.
+    Возвращает тип сделки."""
     diff = real - item['guess']
     lbl = item['label']
     state['total_profit'] += diff
@@ -149,6 +171,12 @@ def _apply_real(state, item, real):
     state['peak_profit'] = max(
         state.get('peak_profit', 0.0),
         state['total_profit'])
+    old = item.get('kind')
+    new = _final_kind(item, real)
+    if old and new != old:
+        _count(state, old, -1)
+        _count(state, new, 1)
+    return new
 
 
 def check_pending(state, key, sec, mode):
@@ -167,6 +195,8 @@ def check_pending(state, key, sec, mode):
             _pending_loaded = True
     msgs = state.setdefault('pending_msgs', [])
     unit = state.get('unit', 'VST')
+    names = {"tp": "тейк", "be": "безубыток",
+             "sl": "стоп"}
     for uid, item in list(items.items()):
         try:
             if now - item['closed'] < 60:
@@ -176,13 +206,18 @@ def check_pending(state, key, sec, mode):
                 item['opened'], item['closed'])
             lbl = item['label']
             if real is not None:
-                _apply_real(state, item, real)
-                db.resolve_trade(uid, real)
+                kind = _apply_real(state, item, real)
+                db.resolve_trade(uid, real, kind)
                 items.pop(uid, None)
+                note = ""
+                if (not item.get('manual')
+                        and kind != item.get('kind')):
+                    note = f"\nИсход: {names.get(kind)}"
                 msgs.append(
                     f"✅ Уточнено по BingX `{lbl}`: "
                     f"`{real:+.2f} {unit}` "
-                    f"(оценка была {item['guess']:+.2f})")
+                    f"(оценка была {item['guess']:+.2f})"
+                    f"{note}")
             elif now - item['closed'] > PENDING_MAX_AGE:
                 db.drop_pending(uid)
                 items.pop(uid, None)
@@ -263,15 +298,18 @@ def closed_outside(state, coins, sym, key, sec, mode):
     if px and ep > 0:
         guess = calc_pnl(side, ep, px, amt)
         pnl = guess if real is None else real
-        if est and real is not None and take:
+        extra = None
+        if est and take:
             half = calc_pnl(side, ep, take, amt) / 2
-            how = "tp" if real > half else "sl"
+            extra = {'tp_line': half, 'was_be': was_be}
+            if real is not None:
+                how = "tp" if real > half else "sl"
         if how == "tp":
             kind = "tp"
         else:
             kind = "be" if was_be else "sl"
         record_trade(state, lbl, pnl, kind,
-                     wait_sym, opened)
+                     wait_sym, opened, extra)
         if how == "tp":
             title = "💰 *ТЕЙК (на бирже)*"
         elif was_be:
@@ -297,7 +335,7 @@ def closed_outside(state, coins, sym, key, sec, mode):
         return True
     record_trade(state, lbl, pnl,
                  "sl" if pnl < 0 else "be",
-                 wait_sym, opened)
+                 wait_sym, opened, {'manual': True})
     if real is not None:
         note = "по данным BingX"
     else:
