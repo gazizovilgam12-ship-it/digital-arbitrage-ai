@@ -11,9 +11,13 @@ MIN_HOLD_SEC = 120       # первые 2 минуты не закрывать
 PENDING_EVERY = 180      # как часто уточнять PnL
 PENDING_MAX_AGE = 24 * 3600
 FEE_TYPES = ("TRADING_FEE", "COMMISSION")
+POS_KEYS = ('side', 'entry_price', 'stop', 'take',
+            'be', 'opened_ts', 'amt')
 _alerts = {}
 _pending_last = 0.0
 _pending_loaded = False
+_saved = {}              # что уже лежит в базе
+_restored = False
 
 
 def clean(t):
@@ -136,6 +140,10 @@ def record_trade(state, lbl, pnl, kind="",
         state.setdefault('pending_trades', {})[uid] = item
     try:
         db.save_trade(lbl, pnl, kind, uid, item)
+        if sym:
+            # позиция закрыта, забываем её сразу
+            db.delete_position(sym)
+            _saved.pop(sym, None)
     except Exception as e:
         print("record_trade db:", e)
 
@@ -230,6 +238,45 @@ def check_pending(state, key, sec, mode):
                   str(e)[:100], flush=True)
 
 
+def _restore(state, coins):
+    """Один раз после запуска достаёт позиции из базы."""
+    global _restored
+    if _restored:
+        return
+    saved = db.load_positions()
+    if saved is None:
+        return
+    _restored = True
+    for sym, data in saved.items():
+        if sym not in coins:
+            continue
+        _saved[sym] = data
+        pos = state['positions'][sym]
+        if not pos['in_position']:
+            pos.update(data)
+            pos.update({'in_position': True,
+                        'prot': False, 'prot_fail': 0})
+        elif (pos['side'] == data.get('side')
+                and not pos.get('opened_ts')):
+            pos['opened_ts'] = data.get('opened_ts', 0)
+
+
+def _persist(state, coins):
+    """Сохраняет в базу изменения открытых позиций."""
+    for sym in coins:
+        pos = state['positions'][sym]
+        if pos['in_position']:
+            if not pos.get('opened_ts'):
+                continue
+            data = {k: pos.get(k) for k in POS_KEYS}
+            if _saved.get(sym) != data:
+                _saved[sym] = data
+                db.save_position(sym, data)
+        elif sym in _saved:
+            _saved.pop(sym)
+            db.delete_position(sym)
+
+
 def adopt(state, sym, side, ep, key, sec, mode,
           sl_pct, amt=0.0):
     """Подхватывает позицию с биржи.
@@ -273,13 +320,13 @@ def closed_outside(state, coins, sym, key, sec, mode):
         px, how = take, "tp"
     elif TP_T in kinds and SL_T not in kinds:
         px, how = stop, "sl"
-    elif not kinds:
-        if last > 0 and stop and take:
-            est = True
-            if abs(last - take) < abs(last - stop):
-                px, how = take, "tp"
-            else:
-                px, how = stop, "sl"
+    elif not kinds and stop and take:
+        est = True
+        # после перезапуска цены нет: считаем стопом
+        if last > 0 and abs(last - take) < abs(last - stop):
+            px, how = take, "tp"
+        else:
+            px, how = stop, "sl"
     was_be = pos['be']
     opened = pos.get('opened_ts', 0)
     real = exchange_pnl(key, sec, mode, sym, opened)
@@ -319,7 +366,7 @@ def closed_outside(state, coins, sym, key, sec, mode):
         if real is not None:
             note = f"по данным BingX; оценка {guess:+.2f}"
         elif est:
-            note = "оценка по ближайшему уровню" + later
+            note = "оценка по уровню" + later
         else:
             note = "оценка по цене ордера" + later
         msgs.append(f"{title} {side} `{lbl}`: "
@@ -368,6 +415,8 @@ def sync_positions(state, coins, key, sec, mode, sl_pct):
             price = float(i.get("avgPrice", 0) or 0)
             active[sym] = (side, price, abs(raw))
 
+        _restore(state, coins)
+
         for sym in coins:
             pos = state['positions'][sym]
             if sym in active:
@@ -384,6 +433,7 @@ def sync_positions(state, coins, key, sec, mode, sl_pct):
                     continue
                 closed_outside(state, coins, sym,
                                key, sec, mode)
+        _persist(state, coins)
         state['sync_ok'] = True
     except Exception as e:
         print("Sync:", e)
