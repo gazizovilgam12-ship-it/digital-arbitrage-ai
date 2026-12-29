@@ -1,23 +1,29 @@
 import time
 import datetime
 from strategy import bingx_req, get_open_orders
-from protect import exchange_stop, cancel_all_cond, SL_T, TP_T
+from protect import (exchange_stop, cancel_all_cond,
+                     SL_T, TP_T)
 import db
 
-FEE_RATE = 0.0005            # оценка комиссии за одну сторону (0.05%)
-COOLDOWN_SEC = 45 * 60       # пауза по монете после закрытия сделки
-MIN_HOLD_SEC = 120           # не считать позицию закрытой в первые 2 минуты
+FEE_RATE = 0.0005        # комиссия за сторону (0.05%)
+COOLDOWN_SEC = 45 * 60   # пауза по монете после сделки
+MIN_HOLD_SEC = 120       # первые 2 минуты не закрывать
+PENDING_EVERY = 180      # как часто уточнять PnL
+PENDING_MAX_AGE = 24 * 3600
 FEE_TYPES = ("TRADING_FEE", "COMMISSION")
 _alerts = {}
+_pending_last = 0.0
+_pending_loaded = False
 
 
 def clean(t):
     """Убирает символы, ломающие Markdown в Telegram."""
-    return str(t).replace("_", " ").replace("*", "").replace("`", "'")[:200]
+    s = str(t).replace("_", " ").replace("*", "")
+    return s.replace("`", "'")[:200]
 
 
 def alert(send_fn, key, text, every=1800):
-    """Предупреждение не чаще чем раз в every секунд для одного key."""
+    """Предупреждение не чаще раза в every секунд."""
     now = time.time()
     if now - _alerts.get(key, 0) >= every:
         _alerts[key] = now
@@ -25,48 +31,58 @@ def alert(send_fn, key, text, every=1800):
 
 
 def msk_now():
-    return datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    return now + datetime.timedelta(hours=3)
 
 
 def calc_pnl(side, ep, px, amt):
-    gross = (px - ep) * amt if side == "LONG" else (ep - px) * amt
+    if side == "LONG":
+        gross = (px - ep) * amt
+    else:
+        gross = (ep - px) * amt
     return gross - (ep + px) * amt * FEE_RATE
 
 
-def exchange_pnl(key, sec, mode, sym, opened_ts):
-    """PnL сделки по истории BingX: результат + комиссии + фандинг.
+def exchange_pnl(key, sec, mode, sym,
+                 opened_ts, closed_ts=None):
+    """PnL по истории BingX (одна попытка, без пауз).
     None, если данных нет или они неполные."""
     if not opened_ts:
         return None
     start = int((opened_ts - 60) * 1000)
-    waits = (5, 10, 20)      # BingX может записать сделку в историю не сразу
-    for attempt in range(len(waits) + 1):
-        try:
-            r = bingx_req(key, sec, "GET", "/openApi/swap/v2/user/income",
-                          {"symbol": sym, "startTime": start, "limit": 100},
-                          signed=True, mode=mode)
-            total, closes, fees = 0.0, 0, 0
-            if r.get("code") == 0:
-                for i in r.get("data") or []:
-                    if i.get("symbol") != sym or int(i.get("time", 0)) < start:
-                        continue
-                    t = str(i.get("incomeType", "")).upper()
-                    if t == "REALIZED_PNL":
-                        closes += 1
-                    elif t in FEE_TYPES:
-                        fees += 1
-                    elif t != "FUNDING_FEE":
-                        continue
-                    total += float(i.get("income", 0) or 0)
-            else:
-                print("income:", r.get("code"), str(r.get("msg"))[:100], flush=True)
-            if closes >= 1 and fees >= 2:
-                return total
-            print(f"income {sym}: closes={closes} fees={fees} try={attempt + 1}", flush=True)
-        except Exception as e:
-            print("income:", type(e).__name__, flush=True)
-        if attempt < len(waits):
-            time.sleep(waits[attempt])
+    end = int(((closed_ts or time.time()) + 300) * 1000)
+    try:
+        r = bingx_req(
+            key, sec, "GET",
+            "/openApi/swap/v2/user/income",
+            {"symbol": sym, "startTime": start,
+             "endTime": end, "limit": 100},
+            signed=True, mode=mode)
+        if r.get("code") != 0:
+            print("income:", r.get("code"),
+                  str(r.get("msg"))[:100], flush=True)
+            return None
+        total, closes, fees = 0.0, 0, 0
+        for i in r.get("data") or []:
+            t_ms = int(i.get("time", 0))
+            if i.get("symbol") != sym:
+                continue
+            if t_ms < start or t_ms > end:
+                continue
+            t = str(i.get("incomeType", "")).upper()
+            if t == "REALIZED_PNL":
+                closes += 1
+            elif t in FEE_TYPES:
+                fees += 1
+            elif t != "FUNDING_FEE":
+                continue
+            total += float(i.get("income", 0) or 0)
+        if closes >= 1 and fees >= 2:
+            return total
+        print(f"income {sym}: closes={closes} "
+              f"fees={fees}", flush=True)
+    except Exception as e:
+        print("income:", type(e).__name__, flush=True)
     return None
 
 
@@ -77,53 +93,132 @@ def levels(side, ep, sl_pct, tp_pct):
     return ep * (1 + sl_pct), ep * (1 - tp_pct)
 
 
-def record_trade(state, lbl, pnl, kind=""):
-    """kind: 'tp' (тейк), 'be' (безубыток), 'sl' (стоп). Победа только tp."""
+def record_trade(state, lbl, pnl, kind="",
+                 sym=None, opened_ts=0):
+    """kind: 'tp', 'be', 'sl'. Победа только tp.
+    sym и opened_ts передают, если pnl это оценка:
+    тогда сделка будет уточнена по BingX."""
+    now = time.time()
+    streak_before = state.get('loss_streak', 0)
     state['trades_count'] += 1
     state['daily_trades'] += 1
     state['total_profit'] += pnl
     state['daily_profit'] += pnl
-    state['coin_stats'][lbl] = state['coin_stats'].get(lbl, 0.0) + pnl
+    coins = state['coin_stats']
+    coins[lbl] = coins.get(lbl, 0.0) + pnl
     if kind == 'tp':
         state['wins'] += 1
     elif kind == 'be':
         state['be_count'] = state.get('be_count', 0) + 1
     else:
         state['losses'] += 1
-    if pnl < 0:
-        state['loss_streak'] = state.get('loss_streak', 0) + 1
-    else:
-        state['loss_streak'] = 0
-    state['last_trade_ts'] = time.time()
-    state['peak_profit'] = max(state.get('peak_profit', 0.0), state['total_profit'])
+    state['loss_streak'] = (
+        streak_before + 1 if pnl < 0 else 0)
+    state['last_trade_ts'] = now
+    state['peak_profit'] = max(
+        state.get('peak_profit', 0.0),
+        state['total_profit'])
+    uid, item = None, None
+    if sym and opened_ts:
+        uid = f"{sym}-{int(now * 1000)}"
+        item = {'sym': sym, 'label': lbl,
+                'opened': opened_ts, 'closed': now,
+                'guess': pnl,
+                'streak_before': streak_before}
+        state.setdefault('pending_trades', {})[uid] = item
     try:
-        db.save_trade(lbl, pnl, kind)
+        db.save_trade(lbl, pnl, kind, uid, item)
     except Exception as e:
         print("record_trade db:", e)
 
 
-def adopt(state, sym, side, ep, key, sec, mode, sl_pct, amt=0.0):
-    """Подхватывает позицию, найденную на бирже. Если там уже стоит стоп, берёт его.
-    amt: объём позиции с биржи (положительный)."""
-    stop, take = levels(side, ep, sl_pct, state.get('tp_pct', 0.016))
+def _apply_real(state, item, real):
+    """Заменяет оценку на точный PnL в статистике."""
+    diff = real - item['guess']
+    lbl = item['label']
+    state['total_profit'] += diff
+    coins = state['coin_stats']
+    coins[lbl] = coins.get(lbl, 0.0) + diff
+    if item['closed'] >= db._day_start():
+        state['daily_profit'] += diff
+    # серию стопов меняем, только если сделка последняя
+    last = state.get('last_trade_ts', 0)
+    if abs(last - item['closed']) < 5:
+        state['loss_streak'] = (
+            item['streak_before'] + 1 if real < 0 else 0)
+    state['peak_profit'] = max(
+        state.get('peak_profit', 0.0),
+        state['total_profit'])
+
+
+def check_pending(state, key, sec, mode):
+    """Уточняет оценки по истории BingX."""
+    global _pending_last, _pending_loaded
+    now = time.time()
+    if now - _pending_last < PENDING_EVERY:
+        return
+    _pending_last = now
+    items = state.setdefault('pending_trades', {})
+    if not _pending_loaded:
+        saved = db.load_pending()
+        if saved is not None:
+            for uid, item in saved.items():
+                items.setdefault(uid, item)
+            _pending_loaded = True
+    msgs = state.setdefault('pending_msgs', [])
+    unit = state.get('unit', 'VST')
+    for uid, item in list(items.items()):
+        try:
+            if now - item['closed'] < 60:
+                continue
+            real = exchange_pnl(
+                key, sec, mode, item['sym'],
+                item['opened'], item['closed'])
+            lbl = item['label']
+            if real is not None:
+                _apply_real(state, item, real)
+                db.resolve_trade(uid, real)
+                items.pop(uid, None)
+                msgs.append(
+                    f"✅ Уточнено по BingX `{lbl}`: "
+                    f"`{real:+.2f} {unit}` "
+                    f"(оценка была {item['guess']:+.2f})")
+            elif now - item['closed'] > PENDING_MAX_AGE:
+                db.drop_pending(uid)
+                items.pop(uid, None)
+                msgs.append(
+                    f"ℹ️ {lbl}: BingX не дал данных "
+                    f"за сутки, осталась оценка "
+                    f"`{item['guess']:+.2f} {unit}`")
+        except Exception as e:
+            print("pending:", type(e).__name__,
+                  str(e)[:100], flush=True)
+
+
+def adopt(state, sym, side, ep, key, sec, mode,
+          sl_pct, amt=0.0):
+    """Подхватывает позицию с биржи.
+    Если там уже стоит стоп, берёт его."""
+    stop, take = levels(
+        side, ep, sl_pct, state.get('tp_pct', 0.016))
     be = False
     xs = exchange_stop(key, sec, mode, sym, side)
     if xs:
         stop = xs
         be = (xs >= ep) if side == "LONG" else (xs <= ep)
     state['positions'][sym].update({
-        'in_position': True, 'side': side, 'entry_price': ep, 'stop': stop,
-        'take': take, 'be': be, 'opened_ts': 0, 'prot': False, 'prot_fail': 0,
-        'amt': amt})
+        'in_position': True, 'side': side,
+        'entry_price': ep, 'stop': stop,
+        'take': take, 'be': be, 'opened_ts': 0,
+        'prot': False, 'prot_fail': 0, 'amt': amt})
 
 
 def closed_outside(state, coins, sym, key, sec, mode):
-    """Позиция исчезла с биржи. Определяет, был ли это стоп или тейк.
-    1) остался только один из ордеров: сработал второй;
-    2) не осталось ни одного: берём ближайший к последней цене уровень (оценка);
+    """Позиция исчезла с биржи. Стоп или тейк:
+    1) остался один ордер: сработал второй;
+    2) нет ни одного: ближайший к цене уровень;
     3) остались оба: закрыто вручную или ликвидация.
-    PnL берётся из истории BingX, а если её нет, оценивается.
-    Возвращает False, если биржа не ответила (повторим в следующем цикле)."""
+    False, если биржа не ответила."""
     c = coins[sym]
     lbl = c['label']
     pos = state['positions'][sym]
@@ -132,16 +227,18 @@ def closed_outside(state, coins, sym, key, sec, mode):
     orders, raw = get_open_orders(key, sec, sym, mode)
     if raw.get("code") != 0:
         return False
-    kinds = {str(o.get("type", "")).upper() for o in orders
-             if str(o.get("positionSide", "")).upper() == side}
+    kinds = {str(o.get("type", "")).upper()
+             for o in orders
+             if str(o.get("positionSide", "")).upper()
+             == side}
     px, how, est = None, "", False
     stop, take = pos.get('stop'), pos.get('take')
+    last = pos.get('last_price') or 0
     if SL_T in kinds and TP_T not in kinds:
         px, how = take, "tp"
     elif TP_T in kinds and SL_T not in kinds:
         px, how = stop, "sl"
     elif not kinds:
-        last = pos.get('last_price') or 0
         if last > 0 and stop and take:
             est = True
             if abs(last - take) < abs(last - stop):
@@ -149,22 +246,32 @@ def closed_outside(state, coins, sym, key, sec, mode):
             else:
                 px, how = stop, "sl"
     was_be = pos['be']
-    real = exchange_pnl(key, sec, mode, sym, pos.get('opened_ts', 0))
+    opened = pos.get('opened_ts', 0)
+    real = exchange_pnl(key, sec, mode, sym, opened)
     left = cancel_all_cond(key, sec, mode, sym)
-    pos.update({'in_position': False, 'side': None, 'entry_price': 0.0, 'be': False,
-                'prot': False, 'prot_fail': 0, 'need_cleanup': left is None,
-                'amt': 0.0,
-                'cooldown_until': time.time() + COOLDOWN_SEC})
+    pos.update({
+        'in_position': False, 'side': None,
+        'entry_price': 0.0, 'be': False,
+        'prot': False, 'prot_fail': 0,
+        'need_cleanup': left is None, 'amt': 0.0,
+        'cooldown_until': time.time() + COOLDOWN_SEC})
     msgs = state.setdefault('pending_msgs', [])
     unit = state.get('unit', 'VST')
+    # если точных данных нет, уточним позже
+    wait_sym = sym if real is None else None
+    later = ", уточню по BingX" if opened else ""
     if px and ep > 0:
         guess = calc_pnl(side, ep, px, amt)
         pnl = guess if real is None else real
-        # Если уровень только угадан, уточняем исход по реальному результату
         if est and real is not None and take:
-            how = "tp" if real > calc_pnl(side, ep, take, amt) / 2 else "sl"
-        kind = "tp" if how == "tp" else ("be" if was_be else "sl")
-        record_trade(state, lbl, pnl, kind)
+            half = calc_pnl(side, ep, take, amt) / 2
+            how = "tp" if real > half else "sl"
+        if how == "tp":
+            kind = "tp"
+        else:
+            kind = "be" if was_be else "sl"
+        record_trade(state, lbl, pnl, kind,
+                     wait_sym, opened)
         if how == "tp":
             title = "💰 *ТЕЙК (на бирже)*"
         elif was_be:
@@ -172,26 +279,41 @@ def closed_outside(state, coins, sym, key, sec, mode):
         else:
             title = "🛑 *СТОП (на бирже)*"
         if real is not None:
-            note = f"по данным BingX; оценка была {guess:+.2f}"
+            note = f"по данным BingX; оценка {guess:+.2f}"
         elif est:
-            note = "оценка по ближайшему уровню"
+            note = "оценка по ближайшему уровню" + later
         else:
-            note = "оценка по цене ордера"
-        msgs.append(f"{title} {side} `{lbl}`: `{pnl:+.2f} {unit}` ({note})")
-    elif real is not None:
-        record_trade(state, lbl, real, "sl" if real < 0 else "be")
-        msgs.append(f"ℹ️ Позиция {lbl} закрыта вне бота: `{real:+.2f} {unit}` "
-                    f"(по данным BingX, учтено в статистике).")
+            note = "оценка по цене ордера" + later
+        msgs.append(f"{title} {side} `{lbl}`: "
+                    f"`{pnl:+.2f} {unit}` ({note})")
+        return True
+    pnl = real
+    if pnl is None and last > 0 and ep > 0:
+        pnl = calc_pnl(side, ep, last, amt)
+    if pnl is None:
+        msgs.append(
+            f"ℹ️ Позиция {lbl} закрыта вне бота. "
+            f"В статистику не попала, смотри BingX.")
+        return True
+    record_trade(state, lbl, pnl,
+                 "sl" if pnl < 0 else "be",
+                 wait_sym, opened)
+    if real is not None:
+        note = "по данным BingX"
     else:
-        msgs.append(f"ℹ️ Позиция {lbl} закрылась на бирже вне бота (вручную или ликвидация). "
-                    f"В статистику бота эта сделка не попала, смотри историю BingX.")
+        note = "оценка по последней цене" + later
+    msgs.append(f"ℹ️ Позиция {lbl} закрыта вне бота: "
+                f"`{pnl:+.2f} {unit}` ({note})")
     return True
 
 
 def sync_positions(state, coins, key, sec, mode, sl_pct):
     state['sync_ok'] = False
     try:
-        d = bingx_req(key, sec, "GET", "/openApi/swap/v2/user/positions", signed=True, mode=mode)
+        d = bingx_req(
+            key, sec, "GET",
+            "/openApi/swap/v2/user/positions",
+            signed=True, mode=mode)
         if d.get("code") != 0:
             return
         active = {}
@@ -205,20 +327,25 @@ def sync_positions(state, coins, key, sec, mode, sl_pct):
                 side = ps
             else:
                 side = "LONG" if raw > 0 else "SHORT"
-            active[sym] = (side, float(i.get("avgPrice", 0) or 0), abs(raw))
+            price = float(i.get("avgPrice", 0) or 0)
+            active[sym] = (side, price, abs(raw))
 
         for sym in coins:
             pos = state['positions'][sym]
             if sym in active:
                 side, ep, amt = active[sym]
-                if not pos['in_position'] or pos['side'] != side:
-                    adopt(state, sym, side, ep, key, sec, mode, sl_pct, amt)
+                if (not pos['in_position']
+                        or pos['side'] != side):
+                    adopt(state, sym, side, ep,
+                          key, sec, mode, sl_pct, amt)
                 else:
                     pos['amt'] = amt
             elif pos['in_position']:
-                if time.time() - pos.get('opened_ts', 0) < MIN_HOLD_SEC:
+                age = time.time() - pos.get('opened_ts', 0)
+                if age < MIN_HOLD_SEC:
                     continue
-                closed_outside(state, coins, sym, key, sec, mode)
+                closed_outside(state, coins, sym,
+                               key, sec, mode)
         state['sync_ok'] = True
     except Exception as e:
         print("Sync:", e)
