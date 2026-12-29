@@ -4,7 +4,8 @@ import time
 import queue
 import threading
 import datetime
-from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+from urllib.parse import (urlsplit, urlunsplit,
+                          parse_qsl, urlencode)
 
 try:
     import psycopg2
@@ -12,16 +13,22 @@ except Exception as e:
     psycopg2 = None
     print("DB: psycopg2 недоступен:", e)
 
-CREATE_SQL = ("CREATE TABLE IF NOT EXISTS trades ("
-              "id SERIAL PRIMARY KEY, "
-              "ts TIMESTAMPTZ NOT NULL, "
-              "label TEXT NOT NULL, "
-              "pnl DOUBLE PRECISION NOT NULL)")
-ALTER_SQL = "ALTER TABLE trades ADD COLUMN IF NOT EXISTS kind TEXT"
-UID_SQL = "ALTER TABLE trades ADD COLUMN IF NOT EXISTS uid TEXT"
-PENDING_SQL = ("CREATE TABLE IF NOT EXISTS pending ("
-               "uid TEXT PRIMARY KEY, "
-               "data TEXT NOT NULL)")
+CREATE_SQL = (
+    "CREATE TABLE IF NOT EXISTS trades ("
+    "id SERIAL PRIMARY KEY, "
+    "ts TIMESTAMPTZ NOT NULL, "
+    "label TEXT NOT NULL, "
+    "pnl DOUBLE PRECISION NOT NULL)")
+ALTER_SQL = (
+    "ALTER TABLE trades "
+    "ADD COLUMN IF NOT EXISTS kind TEXT")
+UID_SQL = (
+    "ALTER TABLE trades "
+    "ADD COLUMN IF NOT EXISTS uid TEXT")
+PENDING_SQL = (
+    "CREATE TABLE IF NOT EXISTS pending ("
+    "uid TEXT PRIMARY KEY, "
+    "data TEXT NOT NULL)")
 
 _q = queue.Queue(maxsize=1000)
 _enabled = False
@@ -36,10 +43,12 @@ def _make_url():
         return ""
     try:
         p = urlsplit(u)
-        q = [(k, v) for k, v in parse_qsl(p.query) if k != "channel_binding"]
+        q = [(k, v) for k, v in parse_qsl(p.query)
+             if k != "channel_binding"]
         if not any(k == "sslmode" for k, _ in q):
             q.append(("sslmode", "require"))
-        return urlunsplit((p.scheme, p.netloc, p.path, urlencode(q), p.fragment))
+        return urlunsplit((p.scheme, p.netloc, p.path,
+                           urlencode(q), p.fragment))
     except Exception:
         return u
 
@@ -71,18 +80,30 @@ def _write(item):
         with conn, conn.cursor() as cur:
             if action == "trade":
                 _, ts, label, pnl, kind, uid, data = item
-                cur.execute("INSERT INTO trades (ts, label, pnl, kind, uid) "
-                            "VALUES (to_timestamp(%s), %s, %s, %s, %s)",
-                            (ts, label, pnl, kind, uid))
+                cur.execute(
+                    "INSERT INTO trades "
+                    "(ts, label, pnl, kind, uid) "
+                    "VALUES (to_timestamp(%s), "
+                    "%s, %s, %s, %s)",
+                    (ts, label, pnl, kind, uid))
                 if uid and data:
-                    cur.execute("INSERT INTO pending (uid, data) VALUES (%s, %s) "
-                                "ON CONFLICT (uid) DO NOTHING", (uid, data))
+                    cur.execute(
+                        "INSERT INTO pending (uid, data) "
+                        "VALUES (%s, %s) "
+                        "ON CONFLICT (uid) DO NOTHING",
+                        (uid, data))
             elif action == "fix":
                 _, uid, pnl = item
-                cur.execute("UPDATE trades SET pnl = %s WHERE uid = %s", (pnl, uid))
-                cur.execute("DELETE FROM pending WHERE uid = %s", (uid,))
+                cur.execute(
+                    "UPDATE trades SET pnl = %s "
+                    "WHERE uid = %s", (pnl, uid))
+                cur.execute(
+                    "DELETE FROM pending WHERE uid = %s",
+                    (uid,))
             elif action == "drop":
-                cur.execute("DELETE FROM pending WHERE uid = %s", (item[1],))
+                cur.execute(
+                    "DELETE FROM pending WHERE uid = %s",
+                    (item[1],))
     finally:
         conn.close()
 
@@ -95,30 +116,34 @@ def _worker():
                 _write(item)
                 break
             except Exception as e:
-                print("DB write:", type(e).__name__, str(e)[:150])
+                print("DB write:", type(e).__name__,
+                      str(e)[:150])
                 time.sleep(5 * (attempt + 1))
         else:
             print("DB: не записано:", item)
 
 
 def init():
-    """Подключается к базе и создаёт таблицы. True, если всё готово."""
+    """Подключается к базе и создаёт таблицы."""
     global _enabled, _url, _worker_started
     _url = _make_url()
     if not _url or psycopg2 is None:
-        print("DB: выключена (нет DATABASE_URL или psycopg2)")
+        print("DB: выключена "
+              "(нет DATABASE_URL или psycopg2)")
         return False
     _enabled = True
     if not _worker_started:
         _worker_started = True
-        threading.Thread(target=_worker, daemon=True).start()
+        threading.Thread(target=_worker,
+                         daemon=True).start()
     for _ in range(3):
         try:
             _ensure_table()
             print("DB: подключена")
             return True
         except Exception as e:
-            print("DB init:", type(e).__name__, str(e)[:150])
+            print("DB init:", type(e).__name__,
+                  str(e)[:150])
             time.sleep(3)
     return False
 
@@ -132,12 +157,14 @@ def _put(item):
         print("DB queue:", e)
 
 
-def save_trade(label, pnl, kind="", uid=None, pending=None):
-    """Ставит сделку в очередь на запись. Не падает и не ждёт базу.
-    uid и pending нужны, если pnl пока только оценка."""
+def save_trade(label, pnl, kind="",
+               uid=None, pending=None):
+    """Ставит сделку в очередь на запись.
+    uid и pending нужны, если pnl пока оценка."""
     try:
         data = json.dumps(pending) if pending else None
-        item = ("trade", time.time(), str(label), float(pnl), str(kind), uid, data)
+        item = ("trade", time.time(), str(label),
+                float(pnl), str(kind), uid, data)
     except Exception as e:
         print("DB save:", e)
         return
@@ -145,7 +172,7 @@ def save_trade(label, pnl, kind="", uid=None, pending=None):
 
 
 def resolve_trade(uid, pnl):
-    """Заменяет оценку на точный PnL и убирает сделку из ожидающих."""
+    """Заменяет оценку на точный PnL."""
     try:
         item = ("fix", str(uid), float(pnl))
     except Exception as e:
@@ -155,54 +182,109 @@ def resolve_trade(uid, pnl):
 
 
 def drop_pending(uid):
-    """Перестаёт ждать уточнения: в статистике остаётся оценка."""
+    """Перестаёт ждать: остаётся оценка."""
     _put(("drop", str(uid)))
 
 
 def load_pending():
-    """Ожидающие уточнения сделки: {uid: данные}. None, если база не ответила."""
+    """Ожидающие сделки: {uid: данные}.
+    None, если база не ответила."""
     if not _enabled:
         return None
     try:
         conn = _connect()
         try:
             with conn, conn.cursor() as cur:
-                cur.execute("SELECT uid, data FROM pending")
+                cur.execute(
+                    "SELECT uid, data FROM pending")
                 rows = cur.fetchall()
         finally:
             conn.close()
-        return {uid: json.loads(data) for uid, data in rows}
+        return {uid: json.loads(data)
+                for uid, data in rows}
     except Exception as e:
-        print("DB pending:", type(e).__name__, str(e)[:150])
+        print("DB pending:", type(e).__name__,
+              str(e)[:150])
         return None
 
 
 def _day_start():
-    """Начало торгового дня: последние 21:00 МСК (18:00 UTC), unix-время."""
+    """Начало торгового дня: 21:00 МСК (18:00 UTC)."""
     now = datetime.datetime.now(datetime.timezone.utc)
-    b = now.replace(hour=18, minute=0, second=0, microsecond=0)
+    b = now.replace(hour=18, minute=0,
+                    second=0, microsecond=0)
     if now < b:
         b -= datetime.timedelta(days=1)
     return b.timestamp()
 
 
 def load_stats():
-    """Статистика и данные для лимитов риска. None, если базы нет или она не ответила."""
+    """Статистика для лимитов риска.
+    None, если базы нет или она не ответила."""
     if not _enabled:
         return None
     try:
         conn = _connect()
         try:
             with conn, conn.cursor() as cur:
-                cur.execute("SELECT label, COUNT(*), COALESCE(SUM(pnl), 0), "
-                            "COUNT(*) FILTER (WHERE kind = 'tp'), "
-                            "COUNT(*) FILTER (WHERE kind = 'be') FROM trades GROUP BY label")
+                cur.execute(
+                    "SELECT label, COUNT(*), "
+                    "COALESCE(SUM(pnl), 0), "
+                    "COUNT(*) FILTER "
+                    "(WHERE kind = 'tp'), "
+                    "COUNT(*) FILTER "
+                    "(WHERE kind = 'be') "
+                    "FROM trades GROUP BY label")
                 rows = cur.fetchall()
-                cur.execute("SELECT COUNT(*), COALESCE(SUM(pnl), 0) FROM trades "
-                            "WHERE ts >= to_timestamp(%s)", (_day_start(),))
+                cur.execute(
+                    "SELECT COUNT(*), "
+                    "COALESCE(SUM(pnl), 0) "
+                    "FROM trades "
+                    "WHERE ts >= to_timestamp(%s)",
+                    (_day_start(),))
                 d = cur.fetchone()
-                cur.execute("SELECT pnl, EXTRACT(EPOCH FROM ts) FROM trades "
-                            "ORDER BY ts DESC, id DESC LIMIT 20")
+                cur.execute(
+                    "SELECT pnl, "
+                    "EXTRACT(EPOCH FROM ts) "
+                    "FROM trades "
+                    "ORDER BY ts DESC, id DESC "
+                    "LIMIT 20")
                 last = cur.fetchall()
-                cur.execute("SELECT COALESCE(MAX(c), 0) FROM "
-                            "(SELECT SUM(pnl) OVER (ORDER BY ts, 
+                cur.execute(
+                    "SELECT COALESCE(MAX(c), 0) FROM "
+                    "(SELECT SUM(pnl) OVER "
+                    "(ORDER BY ts, id) AS c "
+                    "FROM trades) t")
+                peak = cur.fetchone()[0]
+        finally:
+            conn.close()
+        total = sum(r[1] for r in rows)
+        wins = sum(r[3] for r in rows)
+        be = sum(r[4] for r in rows)
+        streak = 0
+        for p, _ in last:
+            if p < 0:
+                streak += 1
+            else:
+                break
+        last_ts = float(last[0][1]) if last else 0.0
+        return {
+            'trades_count': int(total),
+            'wins': int(wins),
+            'be_count': int(be),
+            'losses': int(total - wins - be),
+            'total_profit': float(sum(r[2] for r in rows)),
+            'coin_stats': {r[0]: float(r[2])
+                           for r in rows},
+            'daily_trades': int(d[0]),
+            'daily_profit': float(d[1]),
+            'loss_streak': streak,
+            'last_trade_ts': last_ts,
+            'peak_profit': max(0.0, float(peak))}
+    except Exception as e:
+        print("DB load:", type(e).__name__,
+              str(e)[:150])
+        return None
+
+
+# END db.py
