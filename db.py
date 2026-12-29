@@ -93,10 +93,11 @@ def _write(item):
                         "ON CONFLICT (uid) DO NOTHING",
                         (uid, data))
             elif action == "fix":
-                _, uid, pnl = item
+                _, uid, pnl, kind = item
                 cur.execute(
-                    "UPDATE trades SET pnl = %s "
-                    "WHERE uid = %s", (pnl, uid))
+                    "UPDATE trades SET pnl = %s, "
+                    "kind = COALESCE(%s, kind) "
+                    "WHERE uid = %s", (pnl, kind, uid))
                 cur.execute(
                     "DELETE FROM pending WHERE uid = %s",
                     (uid,))
@@ -171,10 +172,11 @@ def save_trade(label, pnl, kind="",
     _put(item)
 
 
-def resolve_trade(uid, pnl):
-    """Заменяет оценку на точный PnL."""
+def resolve_trade(uid, pnl, kind=None):
+    """Заменяет оценку на точный PnL и тип.
+    kind=None: тип не менять."""
     try:
-        item = ("fix", str(uid), float(pnl))
+        item = ("fix", str(uid), float(pnl), kind)
     except Exception as e:
         print("DB resolve:", e)
         return
