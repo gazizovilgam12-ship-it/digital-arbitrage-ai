@@ -1,4 +1,5 @@
 import os
+import json
 import time
 import queue
 import threading
@@ -17,6 +18,10 @@ CREATE_SQL = ("CREATE TABLE IF NOT EXISTS trades ("
               "label TEXT NOT NULL, "
               "pnl DOUBLE PRECISION NOT NULL)")
 ALTER_SQL = "ALTER TABLE trades ADD COLUMN IF NOT EXISTS kind TEXT"
+UID_SQL = "ALTER TABLE trades ADD COLUMN IF NOT EXISTS uid TEXT"
+PENDING_SQL = ("CREATE TABLE IF NOT EXISTS pending ("
+               "uid TEXT PRIMARY KEY, "
+               "data TEXT NOT NULL)")
 
 _q = queue.Queue(maxsize=1000)
 _enabled = False
@@ -50,6 +55,8 @@ def _ensure_table():
         with conn, conn.cursor() as cur:
             cur.execute(CREATE_SQL)
             cur.execute(ALTER_SQL)
+            cur.execute(UID_SQL)
+            cur.execute(PENDING_SQL)
     finally:
         conn.close()
     _table_ok = True
@@ -58,12 +65,24 @@ def _ensure_table():
 def _write(item):
     if not _table_ok:
         _ensure_table()
-    ts, label, pnl, kind = item
+    action = item[0]
     conn = _connect()
     try:
         with conn, conn.cursor() as cur:
-            cur.execute("INSERT INTO trades (ts, label, pnl, kind) VALUES (to_timestamp(%s), %s, %s, %s)",
-                        (ts, label, pnl, kind))
+            if action == "trade":
+                _, ts, label, pnl, kind, uid, data = item
+                cur.execute("INSERT INTO trades (ts, label, pnl, kind, uid) "
+                            "VALUES (to_timestamp(%s), %s, %s, %s, %s)",
+                            (ts, label, pnl, kind, uid))
+                if uid and data:
+                    cur.execute("INSERT INTO pending (uid, data) VALUES (%s, %s) "
+                                "ON CONFLICT (uid) DO NOTHING", (uid, data))
+            elif action == "fix":
+                _, uid, pnl = item
+                cur.execute("UPDATE trades SET pnl = %s WHERE uid = %s", (pnl, uid))
+                cur.execute("DELETE FROM pending WHERE uid = %s", (uid,))
+            elif action == "drop":
+                cur.execute("DELETE FROM pending WHERE uid = %s", (item[1],))
     finally:
         conn.close()
 
@@ -79,11 +98,11 @@ def _worker():
                 print("DB write:", type(e).__name__, str(e)[:150])
                 time.sleep(5 * (attempt + 1))
         else:
-            print("DB: сделка не записана:", item)
+            print("DB: не записано:", item)
 
 
 def init():
-    """Подключается к базе и создаёт таблицу. True, если всё готово."""
+    """Подключается к базе и создаёт таблицы. True, если всё готово."""
     global _enabled, _url, _worker_started
     _url = _make_url()
     if not _url or psycopg2 is None:
@@ -104,14 +123,58 @@ def init():
     return False
 
 
-def save_trade(label, pnl, kind=""):
-    """Ставит сделку в очередь на запись. Не падает и не ждёт базу."""
+def _put(item):
     if not _enabled:
         return
     try:
-        _q.put_nowait((time.time(), str(label), float(pnl), str(kind)))
+        _q.put_nowait(item)
     except Exception as e:
         print("DB queue:", e)
+
+
+def save_trade(label, pnl, kind="", uid=None, pending=None):
+    """Ставит сделку в очередь на запись. Не падает и не ждёт базу.
+    uid и pending нужны, если pnl пока только оценка."""
+    try:
+        data = json.dumps(pending) if pending else None
+        item = ("trade", time.time(), str(label), float(pnl), str(kind), uid, data)
+    except Exception as e:
+        print("DB save:", e)
+        return
+    _put(item)
+
+
+def resolve_trade(uid, pnl):
+    """Заменяет оценку на точный PnL и убирает сделку из ожидающих."""
+    try:
+        item = ("fix", str(uid), float(pnl))
+    except Exception as e:
+        print("DB resolve:", e)
+        return
+    _put(item)
+
+
+def drop_pending(uid):
+    """Перестаёт ждать уточнения: в статистике остаётся оценка."""
+    _put(("drop", str(uid)))
+
+
+def load_pending():
+    """Ожидающие уточнения сделки: {uid: данные}. None, если база не ответила."""
+    if not _enabled:
+        return None
+    try:
+        conn = _connect()
+        try:
+            with conn, conn.cursor() as cur:
+                cur.execute("SELECT uid, data FROM pending")
+                rows = cur.fetchall()
+        finally:
+            conn.close()
+        return {uid: json.loads(data) for uid, data in rows}
+    except Exception as e:
+        print("DB pending:", type(e).__name__, str(e)[:150])
+        return None
 
 
 def _day_start():
@@ -142,29 +205,4 @@ def load_stats():
                             "ORDER BY ts DESC, id DESC LIMIT 20")
                 last = cur.fetchall()
                 cur.execute("SELECT COALESCE(MAX(c), 0) FROM "
-                            "(SELECT SUM(pnl) OVER (ORDER BY ts, id) AS c FROM trades) t")
-                peak = cur.fetchone()[0]
-        finally:
-            conn.close()
-        total = sum(r[1] for r in rows)
-        wins = sum(r[3] for r in rows)
-        be = sum(r[4] for r in rows)
-        streak = 0
-        for p, _ in last:
-            if p < 0:
-                streak += 1
-            else:
-                break
-        return {'trades_count': int(total), 'wins': int(wins), 'be_count': int(be),
-                'losses': int(total - wins - be),
-                'total_profit': float(sum(r[2] for r in rows)),
-                'coin_stats': {r[0]: float(r[2]) for r in rows},
-                'daily_trades': int(d[0]), 'daily_profit': float(d[1]),
-                'loss_streak': streak, 'last_trade_ts': float(last[0][1]) if last else 0.0,
-                'peak_profit': max(0.0, float(peak))}
-    except Exception as e:
-        print("DB load:", type(e).__name__, str(e)[:150])
-        return None
-
-
-# END db.py
+                            "(SELECT SUM(pnl) OVER (ORDER BY ts, 
