@@ -29,6 +29,10 @@ PENDING_SQL = (
     "CREATE TABLE IF NOT EXISTS pending ("
     "uid TEXT PRIMARY KEY, "
     "data TEXT NOT NULL)")
+OPEN_SQL = (
+    "CREATE TABLE IF NOT EXISTS open_positions ("
+    "sym TEXT PRIMARY KEY, "
+    "data TEXT NOT NULL)")
 
 _q = queue.Queue(maxsize=1000)
 _enabled = False
@@ -66,6 +70,7 @@ def _ensure_table():
             cur.execute(ALTER_SQL)
             cur.execute(UID_SQL)
             cur.execute(PENDING_SQL)
+            cur.execute(OPEN_SQL)
     finally:
         conn.close()
     _table_ok = True
@@ -105,6 +110,18 @@ def _write(item):
                 cur.execute(
                     "DELETE FROM pending WHERE uid = %s",
                     (item[1],))
+            elif action == "pos":
+                _, sym, data = item
+                cur.execute(
+                    "INSERT INTO open_positions "
+                    "(sym, data) VALUES (%s, %s) "
+                    "ON CONFLICT (sym) DO UPDATE "
+                    "SET data = EXCLUDED.data",
+                    (sym, data))
+            elif action == "posdel":
+                cur.execute(
+                    "DELETE FROM open_positions "
+                    "WHERE sym = %s", (item[1],))
     finally:
         conn.close()
 
@@ -188,26 +205,49 @@ def drop_pending(uid):
     _put(("drop", str(uid)))
 
 
-def load_pending():
-    """Ожидающие сделки: {uid: данные}.
-    None, если база не ответила."""
+def save_position(sym, data):
+    """Запоминает открытую позицию."""
+    try:
+        item = ("pos", str(sym), json.dumps(data))
+    except Exception as e:
+        print("DB pos:", e)
+        return
+    _put(item)
+
+
+def delete_position(sym):
+    """Забывает позицию после закрытия."""
+    _put(("posdel", str(sym)))
+
+
+def _load_json(sql):
+    """{ключ: данные} или None, если база не ответила."""
     if not _enabled:
         return None
     try:
         conn = _connect()
         try:
             with conn, conn.cursor() as cur:
-                cur.execute(
-                    "SELECT uid, data FROM pending")
+                cur.execute(sql)
                 rows = cur.fetchall()
         finally:
             conn.close()
-        return {uid: json.loads(data)
-                for uid, data in rows}
+        return {k: json.loads(v) for k, v in rows}
     except Exception as e:
-        print("DB pending:", type(e).__name__,
+        print("DB read:", type(e).__name__,
               str(e)[:150])
         return None
+
+
+def load_pending():
+    """Ожидающие уточнения сделки."""
+    return _load_json("SELECT uid, data FROM pending")
+
+
+def load_positions():
+    """Сохранённые открытые позиции."""
+    return _load_json(
+        "SELECT sym, data FROM open_positions")
 
 
 def _day_start():
